@@ -13,11 +13,20 @@ export type TTSHighlightOptions = {
   color: string;
 };
 
+// The language of a voice that reads any language (ISO 639 "multiple
+// languages"). Its preference is kept under this code, not the book's.
+export const MULTILINGUAL_LANG = 'mul';
+
 export type TTSVoice = {
   id: string;
   name: string;
   lang: string;
   disabled?: boolean;
+  // A name the user's own service gave, shown as is: run through the
+  // translator, one that matches a UI string would come out translated.
+  literalName?: boolean;
+  // Shown as a badge and used to filter; absent when the engine does not say.
+  gender?: 'female' | 'male';
 };
 
 export type TTSVoicesGroup = {
@@ -25,6 +34,11 @@ export type TTSVoicesGroup = {
   name: string;
   voices: TTSVoice[];
   disabled?: boolean;
+  // Named by the user (their own service): shown as is, like a voice's literalName.
+  literalName?: boolean;
+  // The client that speaks these voices (its persisted name), so a picker can
+  // remember it as a language's default.
+  engine?: string;
 };
 
 export type TTSMark = {
@@ -32,4 +46,22 @@ export type TTSMark = {
   name: string;
   text: string;
   language: string;
+  // The voice of the character who says it (roleVoices.ts); the language's
+  // own reads the rest.
+  voice?: string;
 };
+
+/** Someone who speaks in a book, and the voice that reads their lines. */
+export interface TTSCharacter {
+  id: string;
+  name: string;
+  aliases: string[];
+  /** Voice id by language code (speechLangCode). */
+  voices: Record<string, string>;
+}
+
+/** A book's characters, each read in a voice of their own when `enabled`. */
+export interface TTSRoles {
+  enabled: boolean;
+  characters: TTSCharacter[];
+}

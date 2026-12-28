@@ -1,5 +1,5 @@
 import { BookMetadata } from '@/libs/document';
-import { TTSHighlightOptions } from '@/services/tts/types';
+import { TTSHighlightOptions, type TTSRoles } from '@/services/tts/types';
 import { TTSHighlightGranularity } from '@/services/tts/types';
 import { TTSMediaMetadataMode } from '@/services/tts/types';
 import { TTSPlayerStyle } from '@/services/tts/types';
@@ -357,6 +357,8 @@ export interface TTSConfig {
   ttsHighlightGranularity: TTSHighlightGranularity;
   ttsMediaMetadata: TTSMediaMetadataMode;
   ttsPlayerStyle: TTSPlayerStyle;
+  // This book's characters, read in voices of their own.
+  ttsRoles?: TTSRoles;
 }
 
 export interface TranslatorConfig {

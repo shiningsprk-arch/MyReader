@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { getBookWithUpdatedMetadata } from '@/utils/book';
+import { getBookWithUpdatedMetadata, isBookLanguageSet } from '@/utils/book';
 import { Book } from '@/types/book';
 import { BookMetadata } from '@/libs/document';
 
@@ -91,5 +91,26 @@ describe('getBookWithUpdatedMetadata', () => {
     const updated = getBookWithUpdatedMetadata(book, editedMeta);
 
     expect(updated.coverImageUrl).toBe('old-cover-url');
+  });
+});
+
+describe('isBookLanguageSet', () => {
+  const bookIn = (language?: string | string[]) => ({ metadata: { title: 'T', language } }) as Book;
+
+  it('is true for a language the file does not declare', () => {
+    expect(isBookLanguageSet(bookIn('en'), undefined)).toBe(true);
+    expect(isBookLanguageSet(bookIn('tr'), 'en-US')).toBe(true);
+  });
+
+  it('is false for the language read from the file', () => {
+    expect(isBookLanguageSet(bookIn('en-US'), 'en-US')).toBe(false);
+    expect(isBookLanguageSet(bookIn(['en', 'fr']), ['en', 'fr'])).toBe(false);
+  });
+
+  it('is false without a usable language', () => {
+    expect(isBookLanguageSet(bookIn(undefined), undefined)).toBe(false);
+    expect(isBookLanguageSet(bookIn(''), 'de')).toBe(false);
+    expect(isBookLanguageSet(bookIn('English'), 'en')).toBe(false);
+    expect(isBookLanguageSet({}, 'en')).toBe(false);
   });
 });

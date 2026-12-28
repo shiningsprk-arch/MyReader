@@ -52,6 +52,17 @@ export const setTTSCacheConfig = (config: TTSCacheConfig): void => {
   }
 };
 
+// One per-book cache store shared by the synthetic engines of a TTS session
+// (Edge and the user's custom services share the book's cache.db).
+export const createBookTTSCacheStore = (
+  appService: AppService | null | undefined,
+  getBookHash: () => string | null,
+): BookTTSCacheStore | null => {
+  const cacheConfig = getTTSCacheConfig();
+  if (!appService || !cacheConfig.enabled) return null;
+  return new BookTTSCacheStore(appService, getBookHash, cacheConfig.budgetMB * 1024 * 1024);
+};
+
 // Pack file IO under AppCache via plugin-fs (native platforms only). The
 // plugin modules load lazily so the web bundle never pulls them in.
 const createNativePackFs = (dir: string): TTSPackFs => ({
@@ -174,9 +185,14 @@ export class BookTTSCacheStore implements TTSCacheStore {
     this.#scheduleCompact();
   }
 
-  async recordMarkKey(section: number, ordinal: number, key: string): Promise<void> {
+  async recordMarkKey(
+    section: number,
+    ordinal: number,
+    key: string,
+    leadKeys?: string[],
+  ): Promise<void> {
     const opened = await this.#open();
-    await opened?.store.recordMarkKey(section, ordinal, key);
+    await opened?.store.recordMarkKey(section, ordinal, key, leadKeys);
   }
 
   // Immediate compaction for downloads (bypasses the debounced timer).
@@ -193,9 +209,9 @@ export class BookTTSCacheStore implements TTSCacheStore {
     return opened ? opened.store.getSectionStatuses() : new Map();
   }
 
-  async getSectionDurations(section: number, voice: string): Promise<Map<number, number>> {
+  async getSectionDurations(section: number, ...voices: string[]): Promise<Map<number, number>> {
     const opened = await this.#open();
-    return opened ? opened.store.getSectionDurations(section, voice) : new Map();
+    return opened ? opened.store.getSectionDurations(section, ...voices) : new Map();
   }
 
   async totalCacheBytes(): Promise<number> {

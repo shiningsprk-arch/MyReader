@@ -4,6 +4,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
+import { getEnabledCustomTTSServices } from '@/store/customTTSStore';
 import { useBookProgress } from '@/store/readerProgressStore';
 import { useProofreadStore } from '@/store/proofreadStore';
 import { TransformContext } from '@/services/transformers/types';
@@ -22,6 +23,8 @@ import { genSSMLRaw, parseSSMLLang } from '@/utils/ssml';
 import { throttle } from '@/utils/throttle';
 import { isCfiInLocation } from '@/utils/cfi';
 import { getLocale } from '@/utils/misc';
+import { isBookLanguageSet } from '@/utils/book';
+import { getPDFSpeechLang } from '@/utils/lang';
 import { estimateTTSTime } from '@/utils/ttsTime';
 import { releaseUnblockAudio, ttsMediaBridge, unblockAudio } from '@/services/tts/ttsMediaBridge';
 import { getBookHashFromKey, ttsSessionManager } from '@/services/tts/TTSSessionManager';
@@ -373,6 +376,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           preprocessCallback: preprocessSSMLForTTS,
           onSectionChange: handleSectionChange,
           documentProvider: createDocumentProvider(view),
+          getRoles: () => getViewSettings(bookKey)?.ttsRoles,
         });
         const speakingLang = controller.getSpeakingLang();
         if (speakingLang) setTtsLang(speakingLang);
@@ -883,8 +887,6 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         }
       }
 
-      const primaryLang = bookData.book.primaryLanguage;
-
       if (ttsControllerRef.current) {
         ttsControllerRef.current.stop();
         ttsControllerRef.current = null;
@@ -928,6 +930,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // book key here or the per-book audio cache never gets a hash to open.
         ttsController.bookKey = bookKey;
         ttsController.setDocumentProvider(createDocumentProvider(view));
+        ttsController.setCustomTTSServices(getEnabledCustomTTSServices);
+        ttsController.getRoles = () => getViewSettings(bookKey)?.ttsRoles;
         ttsControllerRef.current = ttsController;
         setTtsController(ttsController);
         ttsSessionManager.claim(bookKey, ttsController, {
@@ -970,22 +974,35 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           getTTSHighlightOptions(viewSettings.ttsHighlightOptions, viewSettings.isEink),
         );
         startController.setHighlightGranularity(viewSettings.ttsHighlightGranularity ?? 'word');
+        const isPDF = bookData.book.format === 'PDF';
+        const speechSection = view.renderer.getContents().find((x) => x.index === ttsFromIndex);
+        const primaryLang = isPDF
+          ? getPDFSpeechLang(
+              bookData.book.primaryLanguage,
+              speechSection?.doc.body?.textContent || '',
+              isBookLanguageSet(bookData.book, bookData.bookDoc?.metadata.language),
+            )
+          : bookData.book.primaryLanguage;
+        const speakSelection = oneTime && !!ttsSpeakRange;
+        // The sentence a PDF starts on can be in another script than its page.
+        // Its page is split into sentences in this language, so set it first.
+        const pdfLang = isPDF && !speakSelection ? parseSSMLLang('', primaryLang) : '';
+        if (pdfLang) startController.setLang(pdfLang);
         const anchoredFromRange = ttsFromRange
           ? startController.anchorRangeInTtsDoc(ttsFromRange)
           : null;
-        const ssml =
-          oneTime && ttsSpeakRange
-            ? genSSMLRaw(ttsSpeakRange.toString().trim())
-            : anchoredFromRange
-              ? view.tts?.from(anchoredFromRange)
-              : view.tts?.start();
+        const ssml = speakSelection
+          ? genSSMLRaw(ttsSpeakRange!.toString().trim())
+          : anchoredFromRange
+            ? view.tts?.from(anchoredFromRange)
+            : view.tts?.start();
         if (ssml) {
-          const lang = parseSSMLLang(ssml, primaryLang) || 'en';
+          const lang = pdfLang || parseSSMLLang(ssml, primaryLang) || 'en';
           setIsPlaying(true);
           emitPlaybackState('playing');
           setTtsLang(lang);
 
-          startController.setLang(lang);
+          if (!pdfLang) startController.setLang(lang);
           startController.setRate(viewSettings.ttsRate);
           startController.setSentenceGap(viewSettings.ttsSentenceGap ?? DEFAULT_SENTENCE_GAP_SEC);
           startController.setParagraphGap(
@@ -1179,10 +1196,15 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     [],
   );
 
-  const handleGetVoices = async (lang: string): Promise<TTSVoicesGroup[]> => {
+  const handleGetVoices = async (
+    lang: string,
+    readingEngine = false,
+  ): Promise<TTSVoicesGroup[]> => {
     const ttsController = ttsControllerRef.current;
     if (ttsController) {
-      return ttsController.getVoices(lang);
+      return readingEngine
+        ? ttsController.ttsClient.getVoices(lang)
+        : ttsController.getVoices(lang);
     }
     return [];
   };

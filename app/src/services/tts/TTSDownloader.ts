@@ -11,16 +11,23 @@
 // produces). CacheWarmer is the client. This module owns only the ordering,
 // progress, and cancellation, so it is fully unit-testable with fakes.
 
+// One utterance of a sentence. `voice` is its character's (roleVoices.ts).
+export interface SentencePart {
+  lang: string;
+  text: string;
+  voice?: string;
+}
+
 export interface DownloadableSentence {
   // Position in the section, 1:1 with the live timeline enumeration.
   ordinal: number;
   // `${blockIndex}:${markName}` — the manifest identity, must match the label
   // ensureTimeline registers during live playback so the fingerprints agree.
   label: string;
-  lang: string;
-  // The preprocessed sentence text: exactly what live playback synthesizes,
-  // so the computed cache key is identical.
-  text: string;
+  // What live playback synthesizes for the sentence, in order, with its
+  // preprocessed text: usually one utterance, more when a tag or a character's
+  // voice splits it. Each part's key is recorded.
+  parts: SentencePart[];
 }
 
 export interface SectionEnumerator {
@@ -31,10 +38,11 @@ export interface SectionEnumerator {
 
 export interface CacheWarmer {
   registerSectionManifest(section: number, labels: string[]): void;
-  // Synthesize this sentence into the cache (a hit is a no-op) and record its
-  // key against the section manifest at the ordinal. Returns whether audio is
-  // now cached for it (false = offline miss / permanent failure).
-  warmSentence(section: number, ordinal: number, lang: string, text: string): Promise<boolean>;
+  // Synthesize this sentence's parts into the cache (a hit is a no-op) and
+  // record their keys against the section manifest at the ordinal. Returns
+  // whether audio is now cached for it (false = offline miss / permanent
+  // failure).
+  warmSentence(section: number, ordinal: number, parts: SentencePart[]): Promise<boolean>;
   // Force any newly-completed sections to compact into packs now (and push,
   // if pack sync is on) rather than waiting for the debounced timer.
   compactCache(): Promise<void>;
@@ -94,7 +102,7 @@ export class TTSDownloader {
           break;
         }
         const s = sentences[done]!;
-        const ok = await this.#warmer.warmSentence(sectionIndex, s.ordinal, s.lang, s.text);
+        const ok = await this.#warmer.warmSentence(sectionIndex, s.ordinal, s.parts);
         if (ok) synthesized++;
         onProgress?.({
           sectionIndex,

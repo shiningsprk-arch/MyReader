@@ -134,6 +134,16 @@ const SCHEMA = [
     key     TEXT,
     PRIMARY KEY (section, ordinal)
   )`,
+  // The keys of a split sentence's parts before its last, recorded with the
+  // last part's key in manifest_marks: the section's download holds them too.
+  `CREATE TABLE IF NOT EXISTS manifest_lead_keys (
+    section INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    part    INTEGER NOT NULL,
+    key     TEXT NOT NULL,
+    PRIMARY KEY (section, ordinal, part)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_manifest_lead_keys_key ON manifest_lead_keys(key)`,
   `CREATE TABLE IF NOT EXISTS packs (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     section          INTEGER NOT NULL,
@@ -157,6 +167,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   #ready: Promise<void> | null = null;
   #pendingTouches = new Map<string, number>();
   #pendingPackTouches = new Map<number, number>();
+  #manifestWrites: Promise<void> = Promise.resolve();
 
   constructor(db: DatabaseService, options: SqliteTTSCacheStoreOptions) {
     this.#db = db;
@@ -260,7 +271,23 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   // Ordered mark names for a section, from the timeline enumeration. An
   // identical re-registration keeps the recorded keys; a changed list (voice
   // or text changes reshape marks rarely; section edits do) resets them.
-  async registerSectionMarks(section: number, marks: string[]): Promise<void> {
+  registerSectionMarks(section: number, marks: string[]): Promise<void> {
+    return this.#writeManifest(() => this.#registerSectionMarks(section, marks));
+  }
+
+  // Manifest writes run one at a time: a sentence's key and the keys of the
+  // parts before its last take several statements, which must not interleave.
+  #writeManifest(write: () => Promise<void>): Promise<void> {
+    const run = this.#afterWrites(write);
+    this.#manifestWrites = run;
+    return run;
+  }
+
+  #afterWrites<T>(run: () => Promise<T>): Promise<T> {
+    return this.#manifestWrites.catch(() => {}).then(run);
+  }
+
+  async #registerSectionMarks(section: number, marks: string[]): Promise<void> {
     await this.#ensureSchema();
     const fingerprint = md5(JSON.stringify(marks));
     const existing = await this.#db.select<DatabaseRow & { fingerprint: string }>(
@@ -290,24 +317,48 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       section,
       marks.length,
     ]);
+    await this.#db.execute('DELETE FROM manifest_lead_keys WHERE section = ? AND ordinal >= ?', [
+      section,
+      marks.length,
+    ]);
   }
 
   // The client observed the sentence at this ordinal actually synthesizing
   // under this cache key. Ordinal-keyed: mark names restart per block, but
-  // the timeline enumeration ordinal is unique within the section.
-  async recordMarkKey(section: number, ordinal: number, key: string): Promise<void> {
-    await this.#ensureSchema();
-    await this.#db.execute('UPDATE manifest_marks SET key = ? WHERE section = ? AND ordinal = ?', [
-      key,
-      section,
-      ordinal,
-    ]);
+  // the timeline enumeration ordinal is unique within the section. A sentence
+  // a tag or a character's voice splits synthesizes in parts: `key` is its
+  // last part's, `leadKeys` those of the parts before it, in order.
+  recordMarkKey(
+    section: number,
+    ordinal: number,
+    key: string,
+    leadKeys: string[] = [],
+  ): Promise<void> {
+    return this.#writeManifest(async () => {
+      await this.#ensureSchema();
+      await this.#db.execute('DELETE FROM manifest_lead_keys WHERE section = ? AND ordinal = ?', [
+        section,
+        ordinal,
+      ]);
+      for (let part = 0; part < leadKeys.length; part++) {
+        await this.#db.execute(
+          `INSERT OR REPLACE INTO manifest_lead_keys (section, ordinal, part, key)
+           VALUES (?, ?, ?, ?)`,
+          [section, ordinal, part, leadKeys[part]!],
+        );
+      }
+      await this.#db.execute(
+        'UPDATE manifest_marks SET key = ? WHERE section = ? AND ordinal = ?',
+        [key, section, ordinal],
+      );
+    });
   }
 
   // Merge every fully cached section into one pack file. Returns the number
   // of packs created. Idle-time work: callers debounce it.
   async compact(): Promise<number> {
     if (!this.#packFs) return 0;
+    await this.#manifestWrites.catch(() => {});
     await this.#ensureSchema();
     const completable = await this.#db.select<
       DatabaseRow & { section: number; fingerprint: string }
@@ -321,7 +372,11 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
           AND NOT EXISTS (
           SELECT 1 FROM manifest_marks mm
             LEFT JOIN entries e ON e.key = mm.key
-           WHERE mm.section = m.section AND (e.key IS NULL OR e.audio IS NULL))`,
+           WHERE mm.section = m.section AND (e.key IS NULL OR e.audio IS NULL))
+          AND NOT EXISTS (
+          SELECT 1 FROM manifest_lead_keys lk
+            LEFT JOIN entries e ON e.key = lk.key
+           WHERE lk.section = m.section AND (e.key IS NULL OR e.audio IS NULL))`,
     );
     let created = 0;
     for (const manifest of completable) {
@@ -332,13 +387,43 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
 
   async #packSection(section: number, fingerprint: string): Promise<boolean> {
     const rows = await this.#db.select<
-      DatabaseRow & { key: string; audio: unknown; boundaries: string; duration_ms: number | null }
+      DatabaseRow & {
+        ordinal: number;
+        key: string;
+        audio: unknown;
+        boundaries: string;
+        duration_ms: number | null;
+      }
     >(
-      `SELECT mm.key, e.audio, e.boundaries, e.duration_ms FROM manifest_marks mm
+      `SELECT mm.ordinal, mm.key, e.audio, e.boundaries, e.duration_ms FROM manifest_marks mm
          JOIN entries e ON e.key = mm.key
         WHERE mm.section = ? ORDER BY mm.ordinal ASC`,
       [section],
     );
+    const leadRows = await this.#db.select<
+      DatabaseRow & {
+        ordinal: number;
+        part: number;
+        key: string;
+        audio: unknown;
+        boundaries: string;
+        duration_ms: number | null;
+      }
+    >(
+      `SELECT lk.ordinal, lk.part, lk.key, e.audio, e.boundaries, e.duration_ms
+         FROM manifest_lead_keys lk
+         JOIN entries e ON e.key = lk.key
+        WHERE lk.section = ? ORDER BY lk.ordinal ASC, lk.part ASC`,
+      [section],
+    );
+    // The earlier parts of a split sentence come before its last.
+    const ordered: typeof rows = [];
+    let lead = 0;
+    for (const row of rows) {
+      while (leadRows[lead] && leadRows[lead]!.ordinal < row.ordinal) lead++;
+      while (leadRows[lead]?.ordinal === row.ordinal) ordered.push(leadRows[lead++]!);
+      ordered.push(row);
+    }
     // Concatenate in reading order; a repeated sentence appears at each of
     // its positions (the pack doubles as a playable section MP3), while the
     // entry row points at the first occurrence.
@@ -348,7 +433,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       boundaries: string;
       durationMs: number | null;
     }[] = [];
-    for (const row of rows) {
+    for (const row of ordered) {
       const audio = toArrayBuffer(row.audio);
       if (!audio) return false;
       parts.push({
@@ -522,6 +607,10 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     const recorded = await this.#db.select<DatabaseRow & { section: number; recorded: number }>(
       `SELECT mm.section, COUNT(*) AS recorded FROM manifest_marks mm
          JOIN entries e ON e.key = mm.key
+        WHERE NOT EXISTS (
+          SELECT 1 FROM manifest_lead_keys lk
+            LEFT JOIN entries le ON le.key = lk.key
+           WHERE lk.section = mm.section AND lk.ordinal = mm.ordinal AND le.key IS NULL)
         GROUP BY mm.section`,
     );
     for (const row of recorded) {
@@ -538,34 +627,45 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     return out;
   }
 
-  // Per-ordinal seconds for one voice's cached sentences of a section. Reads
-  // boundaries/duration_ms only (audio stays untouched, packed or not):
-  // decode-time duration when recorded, else the last word boundary's end.
-  async getSectionDurations(section: number, voice: string): Promise<Map<number, number>> {
+  // Per-ordinal seconds for a section's cached sentences that end in one of
+  // these voices. Reads boundaries/duration_ms only (audio stays untouched,
+  // packed or not): decode-time duration when recorded, else the last word
+  // boundary's end. The other parts of a split sentence count too, in whatever
+  // voice they are; one that is stored no more leaves the sentence out.
+  async getSectionDurations(section: number, ...voices: string[]): Promise<Map<number, number>> {
+    if (!voices.length) return new Map();
     await this.#ensureSchema();
     const out = new Map<number, number>();
-    const rows = await this.#db.select<
-      DatabaseRow & { ordinal: number; boundaries: string; duration_ms: number | null }
-    >(
-      `SELECT mm.ordinal, e.boundaries, e.duration_ms FROM manifest_marks mm
-         JOIN entries e ON e.key = mm.key
-        WHERE mm.section = ? AND e.voice = ?`,
-      [section, voice],
+    const inVoices = `e.voice IN (${voices.map(() => '?').join(', ')})`;
+    const rows = await this.#afterWrites(() =>
+      this.#db.select<
+        DatabaseRow & { ordinal: number; boundaries: string | null; duration_ms: number | null }
+      >(
+        `SELECT mm.ordinal, e.boundaries, e.duration_ms FROM manifest_marks mm
+           JOIN entries e ON e.key = mm.key
+          WHERE mm.section = ? AND ${inVoices}
+         UNION ALL
+         SELECT lk.ordinal, le.boundaries, le.duration_ms FROM manifest_lead_keys lk
+           JOIN manifest_marks mm ON mm.section = lk.section AND mm.ordinal = lk.ordinal
+           JOIN entries e ON e.key = mm.key
+           LEFT JOIN entries le ON le.key = lk.key
+          WHERE lk.section = ? AND ${inVoices}`,
+        [section, ...voices, section, ...voices],
+      ),
     );
     for (const row of rows) {
       let seconds = row.duration_ms != null ? row.duration_ms / 1000 : 0;
       if (!(seconds > 0)) {
         try {
-          const boundaries = JSON.parse(row.boundaries) as TTSWordBoundary[];
+          const boundaries = JSON.parse(row.boundaries ?? '[]') as TTSWordBoundary[];
           const last = boundaries[boundaries.length - 1];
           // Boundary offsets are Edge wire ticks (100ns) from stream start.
           if (last) seconds = (last.offset + last.duration) / 10_000_000;
-        } catch {
-          continue;
-        }
+        } catch {}
       }
-      if (seconds > 0) out.set(row.ordinal, seconds);
+      out.set(row.ordinal, seconds > 0 ? (out.get(row.ordinal) ?? 0) + seconds : NaN);
     }
+    for (const [ordinal, seconds] of out) if (Number.isNaN(seconds)) out.delete(ordinal);
     return out;
   }
 

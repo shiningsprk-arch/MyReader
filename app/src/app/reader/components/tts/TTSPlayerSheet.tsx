@@ -1,5 +1,6 @@
 import clsx from 'clsx';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import type { ChangeEvent } from 'react';
 import {
   MdAlarm,
   MdArrowBackIosNew,
@@ -16,8 +17,11 @@ import {
 import { RiVoiceAiFill } from 'react-icons/ri';
 import { useRouter } from 'next/navigation';
 import { TTSVoicesGroup } from '@/services/tts';
+import type { TTSCharacter, TTSRoles } from '@/services/tts/types';
 import { DEFAULT_SENTENCE_GAP_SEC } from '@/services/tts/EdgeTTSClient';
 import { DEFAULT_PARAGRAPH_GAP_SEC } from '@/services/tts/TTSController';
+import { TTSUtils } from '@/services/tts/TTSUtils';
+import { saveViewSettings } from '@/helpers/settings';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useReaderStore } from '@/store/readerStore';
@@ -27,18 +31,28 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { TranslationFunc, useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { navigateToLogin } from '@/utils/nav';
-import { getLanguageName } from '@/utils/lang';
+import { getLanguageName, isSameLang, speechLangCode } from '@/utils/lang';
+import { getBookLanguages } from '@/utils/book';
 import { formatPlaybackTime } from '@/utils/time';
+import { uniqueId } from '@/utils/misc';
 import Dialog from '@/components/Dialog';
+import {
+  BoxedList,
+  NavigationRow,
+  SettingLabel,
+  SettingsRow,
+  SettingsSelect,
+} from '@/components/settings/primitives';
 import { TTSPlaybackInfo } from './usePlaybackInfo';
 import { useCountdownLabel } from './useCountdownLabel';
 import TTSScrubber from './TTSScrubber';
 import SpeedRuler, { formatRate } from './SpeedRuler';
 import TickRuler from './TickRuler';
 import TTSChaptersView from './TTSChaptersView';
+import { TTSRolesView, TTSRoleView } from './TTSRolesView';
 import type { UseTTSDownloadsResult } from '@/app/reader/hooks/useTTSDownloads';
 
-type SheetView = 'main' | 'speed' | 'voice' | 'timer' | 'chapters';
+type SheetView = 'main' | 'speed' | 'voice' | 'timer' | 'chapters' | 'roles' | 'role';
 
 export const formatGap = (sec: number) => `${parseFloat(sec.toFixed(2))}s`;
 
@@ -85,7 +99,8 @@ type TTSPlayerSheetProps = {
   onSetRate: (rate: number) => void;
   onSetSentenceGap: (sec: number) => void;
   onSetParagraphGap: (sec: number) => void;
-  onGetVoices: (lang: string) => Promise<TTSVoicesGroup[]>;
+  // `readingEngine`: only the voices of the engine reading now.
+  onGetVoices: (lang: string, readingEngine?: boolean) => Promise<TTSVoicesGroup[]>;
   onSetVoice: (voice: string, lang: string) => void;
   onGetVoiceId: () => string;
   onSelectTimeout: (bookKey: string, value: number) => void;
@@ -141,6 +156,14 @@ const TTSPlayerSheet = ({
 
   const [view, setView] = useState<SheetView>('main');
   const [voiceGroups, setVoiceGroups] = useState<TTSVoicesGroup[]>([]);
+  // They are only those of the engine reading now, which a character can have.
+  const [hasRoleVoices, setHasRoleVoices] = useState(false);
+  // Another language of a bilingual book, whose default voice is being chosen
+  // ('' for the language being read).
+  const [voiceLanguage, setVoiceLanguage] = useState('');
+  // The character being edited, or whose voice is being chosen; '' in the list
+  // of them, null outside it.
+  const [roleId, setRoleId] = useState<string | null>(null);
   const [rate, setRate] = useState(viewSettings?.ttsRate ?? 1.0);
   const [gap, setGap] = useState(viewSettings?.ttsSentenceGap ?? DEFAULT_SENTENCE_GAP_SEC);
   const [paragraphGap, setParagraphGap] = useState(
@@ -154,6 +177,10 @@ const TTSPlayerSheet = ({
   const iconSize32 = useResponsiveSize(32);
 
   const book = getBookData(bookKey)?.book;
+  const voiceLanguages = useMemo(() => {
+    const languages = getBookLanguages(book).filter((lang) => !isSameLang(lang, ttsLang));
+    return languages.length ? [ttsLang, ...languages] : [];
+  }, [book, ttsLang]);
   const sectionLabel = progress?.sectionLabel;
   const isEink = viewSettings?.isEink ?? false;
 
@@ -165,29 +192,51 @@ const TTSPlayerSheet = ({
     setGap(getViewSettings(bookKey)?.ttsSentenceGap ?? DEFAULT_SENTENCE_GAP_SEC);
     setParagraphGap(getViewSettings(bookKey)?.ttsParagraphGap ?? DEFAULT_PARAGRAPH_GAP_SEC);
     setSelectedVoice(onGetVoiceId());
+    setVoiceLanguage('');
+    setRoleId(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
+  // Another language, and a character, is read by the engine reading now:
+  // offer its voices only.
+  const engineOnly = !!voiceLanguage || roleId !== null;
   useEffect(() => {
     if (!isOpen) return;
+    // A request superseded by a newer one (the language changed) must not
+    // overwrite its result.
+    let current = true;
+    setHasRoleVoices(false);
     const fetchVoices = async () => {
-      const groups = await onGetVoices(ttsLang);
+      // Another language or a character is read by the engine reading now:
+      // offer its voices only.
+      const groups = await onGetVoices(voiceLanguage || ttsLang, engineOnly);
+      if (!current) return;
       const voicesCount = groups.reduce((acc, group) => acc + group.voices.length, 0);
       if (!groups || voicesCount === 0) {
-        setVoiceGroups([
-          {
-            id: 'no-voices',
-            name: _('Voices for {{lang}}', { lang: getLanguageName(ttsLang) }),
-            voices: [],
-          },
-        ]);
+        setVoiceGroups(
+          roleId
+            ? []
+            : [
+                {
+                  id: 'no-voices',
+                  name: _('Voices for {{lang}}', { lang: getLanguageName(ttsLang) }),
+                  voices: [],
+                },
+              ],
+        );
       } else {
         setVoiceGroups(groups);
       }
+      setHasRoleVoices(engineOnly);
     };
     fetchVoices();
+    return () => {
+      current = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, ttsLang]);
+  }, [isOpen, ttsLang, voiceLanguage, engineOnly]);
+
+  const offeredGroups = roleId && !hasRoleVoices ? [] : voiceGroups;
 
   const handleSelectRate = (value: number) => {
     setRate(value);
@@ -231,7 +280,58 @@ const TTSPlayerSheet = ({
     saveSettings(envConfig, settings);
   };
 
-  const handleSelectVoice = (voice: string, lang: string) => {
+  const handleLanguageChange = (event: ChangeEvent<HTMLSelectElement>) => {
+    // No voice of the language left behind can be picked for the new one.
+    setVoiceGroups([]);
+    setVoiceLanguage(event.target.value === ttsLang ? '' : event.target.value);
+  };
+
+  const roles: TTSRoles = viewSettings?.ttsRoles ?? { enabled: false, characters: [] };
+  const roleLang = speechLangCode(voiceLanguage || ttsLang);
+  const savedRole = roles.characters.find(({ id }) => id === roleId);
+  // A new character is saved once it has a name.
+  const role = roleId ? (savedRole ?? { id: roleId, name: '', aliases: [], voices: {} }) : null;
+  const saveRoles = (next: TTSRoles) =>
+    void saveViewSettings(envConfig, bookKey, 'ttsRoles', next, true, false);
+  const saveRole = (character: TTSCharacter) =>
+    saveRoles(
+      savedRole
+        ? { ...roles, characters: roles.characters.map((c) => (c === savedRole ? character : c)) }
+        : {
+            // The first one turns it on.
+            enabled: roles.enabled || !roles.characters.length,
+            characters: [...roles.characters, character],
+          },
+    );
+  const openVoices = () => setView('voice');
+  const handleSelectRoleVoice = (voice?: string) => {
+    if (!role) return;
+    const voices = { ...role.voices };
+    if (voice) voices[roleLang] = voice;
+    else delete voices[roleLang];
+    saveRole({ ...role, voices });
+    setView('role');
+  };
+  const handleBack = () => {
+    if (view === 'role') {
+      setRoleId('');
+      setView('roles');
+    } else if (view === 'roles') {
+      setRoleId(null);
+      setView('voice');
+    } else {
+      setView(role ? 'role' : 'main');
+    }
+  };
+
+  const handleSelectVoice = (group: TTSVoicesGroup, voice: string, lang: string) => {
+    // That language's default voice: the engine reading now speaks its coming
+    // paragraphs with it, after any it has already prepared.
+    if (voiceLanguage) {
+      TTSUtils.setDefaultVoice(group.engine ?? '', voiceLanguage, voice);
+      setView('main');
+      return;
+    }
     onSetVoice(voice, lang);
     setSelectedVoice(voice);
     const vs = getViewSettings(bookKey)!;
@@ -258,10 +358,24 @@ const TTSPlayerSheet = ({
   };
 
   const timeoutOptions = getTTSTimeoutOptions(_);
-  const currentVoiceNameKey = voiceGroups
+  const currentVoice = voiceGroups
     .flatMap((group) => group.voices)
-    .find((voice) => voice.id === selectedVoice)?.name;
-  const currentVoiceName = currentVoiceNameKey ? _(currentVoiceNameKey) : undefined;
+    .find((voice) => voice.id === selectedVoice);
+  const currentVoiceName = currentVoice
+    ? currentVoice.literalName
+      ? currentVoice.name
+      : _(currentVoice.name)
+    : undefined;
+  const voiceName = (voice: TTSVoicesGroup['voices'][number]) =>
+    voice.literalName ? voice.name : _(voice.name);
+  // A voice of another engine isn't read with now.
+  const roleVoiceName = (character: TTSCharacter) => {
+    const voice = voiceGroups
+      .flatMap((group) => group.voices)
+      .find(({ id }) => id === character.voices[roleLang]);
+    return voice ? voiceName(voice) : _('Default');
+  };
+  const roleName = role?.name || _('Add Character');
   // Armed timer shows its live countdown on the button; otherwise the button
   // just names itself (the alarm icon already carries the affordance).
   const timerCaption = timeoutOption > 0 && timerLabel ? timerLabel : _('Sleep Timer');
@@ -270,6 +384,19 @@ const TTSPlayerSheet = ({
   // vertical space is tight); sub-views keep the back button and their title.
   // Desktop hides the drag handle and has no swipe-to-dismiss, so the main
   // view floats the standard dialog close pill over its top-right corner.
+  const viewTitle =
+    view === 'speed'
+      ? _('Speed')
+      : view === 'voice'
+        ? _('Select Voice')
+        : view === 'roles'
+          ? _('Multi-role Narration')
+          : view === 'role'
+            ? roleName
+            : view === 'chapters'
+              ? _('Offline Audio')
+              : _('Set Timeout');
+
   const header =
     view === 'main' ? (
       <button
@@ -290,20 +417,14 @@ const TTSPlayerSheet = ({
         <button
           type='button'
           aria-label={_('Go Back')}
-          onClick={() => setView('main')}
+          onClick={handleBack}
           className='btn btn-ghost btn-circle z-10 flex h-8 min-h-8 w-8 hover:bg-transparent focus:outline-none'
         >
           <MdArrowBackIosNew size={iconSize24 * 0.8} className='rtl:rotate-180' />
         </button>
         <div className='pointer-events-none absolute inset-0 flex items-center justify-center'>
-          <span className='line-clamp-1 text-center font-bold'>
-            {view === 'speed'
-              ? _('Speed')
-              : view === 'voice'
-                ? _('Select Voice')
-                : view === 'chapters'
-                  ? _('Offline Audio')
-                  : _('Set Timeout')}
+          <span dir='auto' className='line-clamp-1 text-center font-bold'>
+            {role ? roleName : viewTitle}
           </span>
         </div>
       </div>
@@ -316,7 +437,10 @@ const TTSPlayerSheet = ({
       snapHeight={0.65}
       title={_('Read Aloud')}
       header={header}
-      boxClassName='sm:!h-auto sm:!max-h-[85%] sm:!w-[420px] sm:!min-w-0'
+      boxClassName={clsx(
+        'sm:!max-h-[85%] sm:!w-[420px] sm:!min-w-0',
+        ['voice', 'roles', 'role'].includes(view) ? 'sm:!h-[85%]' : 'sm:!h-auto',
+      )}
       contentClassName='!px-4 sm:!px-4 mt-[-4px]'
       onClose={onClose}
     >
@@ -415,7 +539,7 @@ const TTSPlayerSheet = ({
             <button
               type='button'
               aria-label={_('Voice')}
-              onClick={() => setView('voice')}
+              onClick={openVoices}
               className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
             >
               <RiVoiceAiFill size={iconSize18} />
@@ -505,39 +629,131 @@ const TTSPlayerSheet = ({
         </div>
       )}
       {view === 'voice' && (
-        <div className='flex w-full flex-col pb-4'>
-          {voiceGroups.map((voiceGroup) => (
+        <div className='settings-content flex w-full flex-col gap-2 pb-4 pt-1'>
+          {!role && (
+            <BoxedList>
+              <NavigationRow
+                title={_('Multi-role Narration')}
+                status={
+                  roles.enabled ? roles.characters.map(({ name }) => name).join(', ') : undefined
+                }
+                onClick={() => {
+                  setRoleId('');
+                  setView('roles');
+                }}
+              />
+            </BoxedList>
+          )}
+          {(role || voiceLanguages.length > 0) && (
+            <BoxedList>
+              {role && (
+                <button
+                  type='button'
+                  aria-pressed={!role.voices[roleLang]}
+                  onClick={() => handleSelectRoleVoice()}
+                  className='focus-visible:ring-base-content/15 flex min-h-14 w-full items-center justify-between gap-3 pe-4 text-start focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset'
+                >
+                  <SettingLabel>{_('Default')}</SettingLabel>
+                  {!role.voices[roleLang] && <MdCheck className='h-5 w-5 shrink-0' />}
+                </button>
+              )}
+              {voiceLanguages.length > 0 && (
+                <SettingsRow label={_('Language')}>
+                  <SettingsSelect
+                    value={voiceLanguage || ttsLang}
+                    onChange={handleLanguageChange}
+                    ariaLabel={_('Language')}
+                    options={voiceLanguages.map((lang) => ({
+                      value: lang,
+                      label: getLanguageName(lang),
+                    }))}
+                  />
+                </SettingsRow>
+              )}
+            </BoxedList>
+          )}
+          {offeredGroups.map((voiceGroup) => (
             <div key={voiceGroup.id}>
               <div className='text-base-content/60 px-2 py-1 text-sm sm:text-xs'>
-                {_('{{engine}}: {{count}} voices', {
-                  engine: _(voiceGroup.name),
-                  count: voiceGroup.voices.length,
-                })}
+                {voiceGroup.voices.length === 1
+                  ? voiceGroup.literalName
+                    ? voiceGroup.name
+                    : _(voiceGroup.name)
+                  : _('{{engine}}: {{count}} voices', {
+                      engine: voiceGroup.literalName ? voiceGroup.name : _(voiceGroup.name),
+                      count: voiceGroup.voices.length,
+                    })}
               </div>
-              {voiceGroup.voices.map((voice) => (
-                <button
-                  key={`${voiceGroup.id}-${voice.id}`}
-                  type='button'
-                  disabled={voice.disabled}
-                  onClick={() => handleSelectVoice(voice.id, voice.lang)}
-                  className='flex w-full items-center gap-2 rounded-lg px-2 py-2 text-start'
-                >
-                  <span className='flex h-6 w-6 items-center justify-center'>
-                    {selectedVoice === voice.id && <MdCheck className='text-base-content' />}
-                  </span>
-                  <span
-                    className={clsx(
-                      'overflow-hidden text-ellipsis text-base sm:text-sm',
-                      voice.disabled && 'text-base-content/40',
-                    )}
+              {voiceGroup.voices.map((voice) => {
+                const selected = role
+                  ? role.voices[roleLang] === voice.id
+                  : voiceLanguage
+                    ? TTSUtils.getDefaultVoice(voiceLanguage)?.voiceId === voice.id
+                    : selectedVoice === voice.id;
+                return (
+                  <button
+                    key={`${voiceGroup.id}-${voice.id}`}
+                    type='button'
+                    disabled={voice.disabled}
+                    onClick={() =>
+                      role
+                        ? handleSelectRoleVoice(voice.id)
+                        : handleSelectVoice(voiceGroup, voice.id, voice.lang)
+                    }
+                    className='flex w-full items-center gap-2 rounded-lg px-2 py-2 text-start'
                   >
-                    {_(voice.name)}
-                  </span>
-                </button>
-              ))}
+                    <span className='flex h-6 w-6 items-center justify-center'>
+                      {selected && <MdCheck className='text-base-content' />}
+                    </span>
+                    <span
+                      className={clsx(
+                        'overflow-hidden text-ellipsis text-base sm:text-sm',
+                        voice.disabled && 'text-base-content/40',
+                      )}
+                    >
+                      {voiceName(voice)}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           ))}
         </div>
+      )}
+      {view === 'roles' && (
+        <TTSRolesView
+          roles={roles}
+          voiceNameOf={roleVoiceName}
+          onToggle={() => saveRoles({ ...roles, enabled: !roles.enabled })}
+          onOpen={(id) => {
+            setRoleId(id);
+            setView('role');
+          }}
+          onAdd={() => {
+            setRoleId(uniqueId());
+            setView('role');
+          }}
+        />
+      )}
+      {view === 'role' && role && (
+        <TTSRoleView
+          key={role.id}
+          character={role}
+          voiceName={roleVoiceName(role)}
+          onChange={saveRole}
+          onPickVoice={openVoices}
+          onDelete={
+            savedRole &&
+            (() => {
+              saveRoles({
+                ...roles,
+                characters: roles.characters.filter((character) => character !== savedRole),
+              });
+              setRoleId('');
+              setView('roles');
+            })
+          }
+        />
       )}
       {view === 'timer' && (
         <div className='flex w-full flex-col pb-4'>

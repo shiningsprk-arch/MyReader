@@ -6,6 +6,7 @@ import {
   estimateSentenceSeconds,
   getMeasuredDuration,
   recordMeasuredDuration,
+  recordParts,
   recordProvisionalDuration,
 } from '@/services/tts/ttsDuration';
 
@@ -151,5 +152,30 @@ describe('persistence', () => {
     });
     expect(() => calibrateVoiceRate('blocked-voice', 'a'.repeat(50), 5)).not.toThrow();
     expect(() => estimateSentenceSeconds('g'.repeat(100), 'en', 'blocked-voice')).not.toThrow();
+  });
+});
+
+describe('a sentence read in parts', () => {
+  test('is as long as its parts, until it is read in one voice again', () => {
+    recordParts(VOICE, [
+      { voiceId: 'tom', text: '“Come in,”' },
+      { voiceId: VOICE, text: ' said Tom.' },
+    ]);
+    recordMeasuredDuration('tom', 'Come in', 2);
+    expect(getMeasuredDuration(VOICE, '“Come in,” said Tom.')).toBeUndefined();
+    recordMeasuredDuration(VOICE, 'said Tom', 1);
+    expect(getMeasuredDuration(VOICE, '“Come in,” said Tom.')).toBe(3);
+    recordMeasuredDuration(VOICE, '“Come in,” said Tom.', 2.5);
+    expect(getMeasuredDuration(VOICE, '“Come in,” said Tom.')).toBe(2.5);
+  });
+
+  test('its parts are found though they come without the spaces between them', () => {
+    recordMeasuredDuration('fr', 'Bonjour', 1);
+    recordMeasuredDuration('tom', 'hello.', 2);
+    recordParts('reader', [
+      { voiceId: 'fr', text: 'Bonjour' },
+      { voiceId: 'tom', text: 'hello.' },
+    ]);
+    expect(getMeasuredDuration('reader', 'Bonjour hello.')).toBe(3);
   });
 });

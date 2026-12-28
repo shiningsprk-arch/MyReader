@@ -23,6 +23,51 @@ export const genSSMLRaw = (text: string) => {
   `;
 };
 
+function* getLanguageBlocks(ssml: string) {
+  let depth = 0;
+  let start = 0;
+  let openEnd = 0;
+  let lang = '';
+  for (const match of ssml.matchAll(/<lang\s+xml:lang="([^"]+)"[^>]*>|<\/lang>/g)) {
+    const tag = match[0];
+    const index = match.index!;
+    if (match[1]) {
+      if (tag.endsWith('/>')) continue;
+      if (depth === 0) {
+        start = index;
+        openEnd = index + tag.length;
+        lang = match[1];
+      }
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+      if (depth === 0) {
+        yield { start, end: index + tag.length, lang, content: ssml.slice(openEnd, index) };
+      }
+    }
+  }
+}
+
+const removeLanguageBlocks = (ssml: string, keep: (lang: string) => boolean) => {
+  let result = '';
+  let from = 0;
+  for (const { start, end, lang } of getLanguageBlocks(ssml)) {
+    if (keep(lang)) continue;
+    result += ssml.slice(from, start);
+    from = end;
+  }
+  return result + ssml.slice(from);
+};
+
+export const escapeXML = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+// XMLSerializer writes &, < and > in text as &amp;, &lt; and &gt;. Read for
+// counting, those are symbols, not the English words `amp`, `lt` and `gt`.
+const XML_ESCAPES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+export const unescapeXMLText = (text: string) =>
+  text.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => XML_ESCAPES[name]!);
+
 export const parseSSMLLang = (ssml: string, primaryLang?: string): string => {
   let lang = 'en';
   const match = ssml.match(/xml:lang\s*=\s*"([^"]+)"/);
@@ -39,11 +84,22 @@ export const parseSSMLLang = (ssml: string, primaryLang?: string): string => {
     }
   }
   primaryLang = code6392to6391(primaryLang?.toLowerCase() || '') || primaryLang;
-  if (lang === 'en' && primaryLang && !isSameLang(lang, primaryLang)) {
+  // `en` is what we fall back to when nothing declared a language, and it is
+  // also what authoring tools stamp on their own: Word leaves `<body
+  // lang="EN-US">` on every converted EPUB. foliate reads the nearest ancestor
+  // with a lang, so that body beats the book's own `<html lang="vi">` and the
+  // whole book gets read by an English voice. Treat the regional variants the
+  // same way as bare `en` and let the book's declared language win.
+  const isDefaultEnglish = lang.split('-')[0] === 'en';
+  if (isDefaultEnglish && primaryLang && !isSameLang(lang, primaryLang)) {
     lang = primaryLang.split('-')[0]!.toLowerCase();
   }
-  const textWithoutLangTags = ssml.replace(/<lang[^>]*>.*?<\/lang>/gs, '');
-  return inferLangFromScript(textWithoutLangTags, lang);
+  // The text between the tags, for counting only (never rendered). Joined
+  // without a space so a word cut by an inline tag stays one word.
+  const text = removeLanguageBlocks(ssml, () => false)
+    .split(/<[^>]*>/)
+    .join('');
+  return inferLangFromScript(unescapeXMLText(text), lang);
 };
 
 const isValidMark = (mark: string) => {
@@ -66,15 +122,29 @@ export const parseSSMLMarks = (ssml: string, primaryLang?: string) => {
 
   let activeMark: string | null = null;
   let currentLang = defaultLang;
+  let currentVoice: string | undefined;
   const langStack: string[] = [];
+
+  // A tag cuts a sentence into fragments. The language comes from all of the
+  // sentence's text in one language scope (the paragraph's own, or one <lang>
+  // block), so a fragment holding only a stray ideograph (between two
+  // <break/>s, say) doesn't get a voice of its own. The text is kept as
+  // written, spaces included, so the words on either side of a tag stay apart.
+  let scope = 0;
+  let scopeCount = 0;
+  const scopeStack: number[] = [];
+  const scopeText = new Map<string, string>();
+  const markScopes: string[] = [];
 
   const tagRegex = /<(\/?)(\w+)([^>]*)>|([^<]+)/g;
 
   let match: RegExpExecArray | null;
   while ((match = tagRegex.exec(ssml)) !== null) {
     if (match[4]) {
-      const rawText = match[4];
+      const rawText = unescapeXMLText(match[4]);
       const text = cleanTextContent(rawText);
+      const key = `${activeMark}\u0000${scope}`;
+      scopeText.set(key, (scopeText.get(key) ?? '') + rawText);
       if (text && activeMark && isValidMark(text)) {
         const offset = plainText.length;
         plainText += text;
@@ -82,8 +152,10 @@ export const parseSSMLMarks = (ssml: string, primaryLang?: string) => {
           offset,
           name: activeMark,
           text,
-          language: inferLangFromScript(text, currentLang) || currentLang,
+          language: currentLang,
+          ...(currentVoice && { voice: currentVoice }),
         });
+        markScopes.push(key);
       } else {
         plainText += cleanTextContent(rawText);
       }
@@ -97,19 +169,30 @@ export const parseSSMLMarks = (ssml: string, primaryLang?: string) => {
         if (nameMatch) {
           activeMark = nameMatch[1]!;
         }
+      } else if (tagName === 'voice') {
+        const voice = isEnd ? undefined : attr?.match(/name="([^"]+)"/)?.[1];
+        currentVoice = voice && decodeURIComponent(voice);
       } else if (tagName === 'lang') {
         if (!isEnd) {
           langStack.push(currentLang);
+          scopeStack.push(scope);
+          scope = ++scopeCount;
           const langMatch = attr?.match(/xml:lang="([^"]+)"/);
           if (langMatch) {
             currentLang = langMatch[1]!;
           }
         } else {
           currentLang = langStack.pop() ?? defaultLang;
+          scope = scopeStack.pop() ?? 0;
         }
       }
     }
   }
+
+  marks.forEach((mark, i) => {
+    const text = scopeText.get(markScopes[i]!)!;
+    mark.language = inferLangFromScript(text, mark.language) || mark.language;
+  });
 
   return { plainText, marks };
 };
@@ -144,36 +227,17 @@ export const filterSSMLWithLang = (
   // Normalize target language
   const normalizedTarget = code6392to6391(targetLang.toLowerCase()) || targetLang.toLowerCase();
 
+  const matchesTarget = (lang: string) =>
+    isSameLang(code6392to6391(lang.toLowerCase()) || lang.toLowerCase(), normalizedTarget);
+
   // Check if target matches main language
   if (isSameLang(normalizedTarget, mainLang)) {
-    // Remove all <lang> blocks that don't match the main language
-    return ssml.replace(/<lang\s+xml:lang="([^"]+)"[^>]*>.*?<\/lang>/gs, (match, langAttr) => {
-      const blockLang = code6392to6391(langAttr.toLowerCase()) || langAttr.toLowerCase();
-      // If the lang block matches the main language, keep it as is
-      if (isSameLang(blockLang, mainLang)) {
-        return match;
-      }
-      // Otherwise remove the entire block
-      return '';
-    });
+    return removeLanguageBlocks(ssml, matchesTarget);
   }
 
-  // Check if target matches any <lang> block
-  const langBlocks: Array<{ match: string; lang: string; content: string }> = [];
-  const langBlockRegex = /<lang\s+xml:lang="([^"]+)"[^>]*>(.*?)<\/lang>/gs;
-  let match: RegExpExecArray | null;
-
-  const tempRegex = new RegExp(langBlockRegex.source, langBlockRegex.flags);
-  while ((match = tempRegex.exec(ssml)) !== null) {
-    const blockLang = code6392to6391(match[1]!.toLowerCase()) || match[1]!.toLowerCase();
-    if (isSameLang(blockLang, normalizedTarget)) {
-      langBlocks.push({
-        match: match[0]!,
-        lang: match[1]!,
-        content: match[2]!,
-      });
-    }
-  }
+  // An inline foreign phrase can introduce a nested <lang> tag inside a
+  // translation. Keep the full outer block and its original marks together.
+  const langBlocks = [...getLanguageBlocks(ssml)].filter((block) => matchesTarget(block.lang));
 
   if (langBlocks.length > 0) {
     const speakOpenMatch = ssml.match(/<speak[^>]*>/i);
@@ -183,7 +247,27 @@ export const filterSSMLWithLang = (
       return ssml;
     }
 
-    const combinedContent = langBlocks.map((block) => block.match).join('');
+    const combinedContent = langBlocks
+      .map((block) => {
+        const match = ssml.slice(block.start, block.end);
+        const firstMarkIndex = block.content.search(/<mark\b[^>]*\/>/i);
+        const textBeforeFirstMark = block.content
+          .slice(0, firstMarkIndex < 0 ? undefined : firstMarkIndex)
+          .replace(/<[^>]+>/g, '')
+          .trim();
+        if (!textBeforeFirstMark) return match;
+
+        // Foliate can place the mark for the first translated sentence
+        // immediately before its <lang> block. Keep that existing mark when
+        // source text is filtered out, even when later translated sentences
+        // already have marks of their own.
+        const precedingMarks = ssml.slice(0, block.start).match(/<mark\b[^>]*\/>/gi);
+        const precedingMark = precedingMarks?.at(-1);
+        if (!precedingMark) return match;
+
+        return match.replace(/(<lang\b[^>]*>)/i, `$1${precedingMark}`);
+      })
+      .join('');
     return `${speakOpenMatch[0]}${combinedContent}${speakCloseMatch[0]}`;
   }
 

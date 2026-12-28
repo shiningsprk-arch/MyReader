@@ -778,6 +778,25 @@ const colorPanelItems = [
 // tts panel items
 const ttsPanelItems = [
   {
+    id: 'settings.tts.customServices',
+    labelKey: _('Custom TTS Services'),
+    keywords: [
+      'tts',
+      'custom',
+      'voice',
+      'api key',
+      'openai',
+      'kokoro',
+      'speech',
+      'byok',
+      '自定义语音',
+      '语音服务',
+      '朗读服务',
+      '自定义TTS',
+    ],
+    section: 'Voices',
+  },
+  {
     id: 'settings.tts.ttsHighlightStyle',
     labelKey: _('TTS Highlighting'),
     keywords: [

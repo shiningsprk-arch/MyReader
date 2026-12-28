@@ -1,6 +1,7 @@
-import { describe, it, expect } from 'vitest';
+// @vitest-environment node
+import { describe, it, expect, vi } from 'vitest';
 
-import { detectLanguage } from '@/utils/lang';
+import { detectLanguage, getPDFSpeechLang, LANGUAGE_SAMPLE_MAX_CHARS } from '@/utils/lang';
 
 describe('detectLanguage - Result Tests', () => {
   describe('English text detection', () => {
@@ -185,6 +186,16 @@ describe('detectLanguage - Result Tests', () => {
         expect(result).toBe('en');
       });
     });
+
+    // franc returns "und" for short CJK headers such as a TXT title line.
+    // Falling back to "en" there means the Chinese chapter regexps never run.
+    // See issue #6172.
+    it('should fall back to script detection when franc cannot classify CJK text', () => {
+      expect(detectLanguage('万国之国')).toBe('zh');
+      expect(detectLanguage('三体')).toBe('zh');
+      expect(detectLanguage('こんにちは')).toBe('ja');
+      expect(detectLanguage('한글 제목')).toBe('ko');
+    });
   });
 
   describe('mixed content', () => {
@@ -269,5 +280,147 @@ describe('detectLanguage - Real World Samples', () => {
       const result = detectLanguage(text);
       expect(result).toBe(expected);
     });
+  });
+});
+
+describe('getPDFSpeechLang', () => {
+  const turkishPage =
+    'Bu kitap bir zamanlar çok uzak bir ülkede yaşayan küçük bir prensin hikayesini anlatıyor. ' +
+    'Prens her sabah gül bahçesine gider ve çiçeklerle konuşurdu.';
+  const englishPage =
+    'Mr. and Mrs. Dursley, of number four, Privet Drive, were proud to say that they were ' +
+    'perfectly normal, thank you very much.';
+
+  it('reads the language of the page when the PDF declares none', () => {
+    expect(getPDFSpeechLang('en', turkishPage)).toBe('tr');
+    expect(getPDFSpeechLang(undefined, turkishPage)).toBe('tr');
+    expect(getPDFSpeechLang('en-US', turkishPage)).toBe('tr');
+  });
+
+  it('keeps English for an English page', () => {
+    expect(getPDFSpeechLang('en', englishPage)).toBe('en');
+  });
+
+  it('keeps a language the PDF declares', () => {
+    expect(getPDFSpeechLang('de', turkishPage)).toBe('de');
+  });
+
+  it('does not guess from a page with too little text', () => {
+    expect(getPDFSpeechLang('en', 'Hasta la vista, baby. I will be back.')).toBe('en');
+    expect(getPDFSpeechLang(undefined, '')).toBe('en');
+  });
+});
+
+describe('detectLanguage - URLs and hashed file names (#7435)', () => {
+  // The header a TXT downloader writes before the book: links and hex file names.
+  const downloaderHeader = [
+    '书名：红楼梦',
+    '作者：曹雪芹',
+    '原始网址：https://www.example.com/book/1234567.html',
+    '封面图片地址：https://images.example.com/cover/9f2c1d7e4b6a8c0d3e5f7a9b1c2d4e6f_640_ori.file',
+    '简介：中国古典长篇章回小说。',
+    '本文件由小说下载器生成，软件地址：https://github.com/404-novel-project/novel-downloader',
+    '',
+    '第一回 甄士隐梦幻识通灵 贾雨村风尘怀闺秀',
+    '![https://i.example.com/a1/%E7%AC%AC%E4%B8%80%E5%9B%9E%E6%8F%92%E5%9B%BE1.png](chapter-8e6cd58956107bec68aecfb07415078b3eb77ca0.png)',
+    '![https://i.example.com/a2/%E7%AC%AC%E4%B8%80%E5%9B%9E%E6%8F%92%E5%9B%BE2.png](chapter-75e6f6ad5478b5e978c8a044a80d3bb595991b9a.png)',
+    '![https://i.example.com/a3/%E7%AC%AC%E4%B8%80%E5%9B%9E%E6%8F%92%E5%9B%BE3.png](chapter-0f35b696098b0db2c996dbf0c5483676d9ef4379.png)',
+    '此开卷第一回也。作者自云：因曾历过一番梦幻之后，故将真事隐去，而借通灵之说，撰此石头记一书也。',
+  ].join('\n');
+
+  it('detects Chinese when the header is full of links', () => {
+    // The TXT converter samples the first 1024 characters.
+    expect(detectLanguage(downloaderHeader.slice(0, 1024))).toBe('zh');
+  });
+
+  it('drops Chinese characters inside a link path', () => {
+    const links = 'https://example.com/封面图片\n'.repeat(50);
+    expect(detectLanguage(`${links}It was the best of times, it was the worst of times.`)).toBe(
+      'en',
+    );
+  });
+
+  it('does not let the space left by removed links fill the sample', () => {
+    const links = 'https://a.co/x\n'.repeat(500);
+    expect(detectLanguage(`${links}这是一个中文文本的示例，用于语言检测测试。`)).toBe('zh');
+  });
+
+  it('keeps Chinese text written right after a link', () => {
+    expect(
+      detectLanguage(
+        'https://www.example.com/book/1.html，这是一个中文文本的示例，用于语言检测测试。',
+      ),
+    ).toBe('zh');
+  });
+
+  it('drops hashed file names joined to other words by underscores', () => {
+    const hashedNames = Array.from(
+      { length: 12 },
+      (_, i) => `9f2c1d7e4b6a8c0d3e5f7a9b1c2d4e${i}f_640`,
+    ).join('\n');
+    expect(detectLanguage(`${hashedNames}\n天下大势，分久必合，合久必分。`)).toBe('zh');
+  });
+
+  it('scans only the first LANGUAGE_SAMPLE_MAX_CHARS of a whole book', () => {
+    // An HTML import passes the whole book body; the noise scan must not grow with it.
+    const book = 'It was the best of times, it was the worst of times.\n'.repeat(100_000);
+    const replace = vi.spyOn(String.prototype, 'replace');
+    try {
+      expect(detectLanguage(book)).toBe('en');
+      const scanned = replace.mock.contexts.map((text) => String(text).length);
+      expect(Math.max(...scanned)).toBeLessThanOrEqual(LANGUAGE_SAMPLE_MAX_CHARS);
+    } finally {
+      replace.mockRestore();
+    }
+  });
+
+  it('still detects English text that contains links', () => {
+    const englishWithLinks =
+      'Source: https://www.example.com/books/9f2c1d7e4b6a8c0d3e5f7a9b1c2d4e6f.html\n' +
+      'It was the best of times, it was the worst of times, it was the age of wisdom, ' +
+      'it was the age of foolishness, it was the epoch of belief.';
+    expect(detectLanguage(englishWithLinks)).toBe('en');
+  });
+});
+
+describe('getPDFSpeechLang - book language and page script (#9295)', () => {
+  const turkishPage =
+    'Bu kitap bir zamanlar \u00e7ok uzak bir \u00fclkede ya\u015fayan k\u00fc\u00e7\u00fck bir prensin hikayesini anlat\u0131yor. ' +
+    'Prens her sabah g\u00fcl bah\u00e7esine gider ve \u00e7i\u00e7eklerle konu\u015furdu.';
+  const chineseAbstract =
+    '\u6458\u8981\uff1a\u672c\u7814\u7a76\u8003\u5bdf\u4e86\u516d\u4e2a\u56fd\u5bb6\u7684\u5c45\u6c11\u5982\u4f55\u770b\u5f85\u547d\u8fd0\uff0c\u4ee5\u53ca\u8fd9\u79cd\u770b\u6cd5\u4e0e\u5e74\u9f84\u548c\u6559\u80b2\u7a0b\u5ea6\u4e4b\u95f4\u7684\u5173\u7cfb\u3002'.repeat(
+      12,
+    );
+  const englishBody =
+    'People who live through a disaster rarely ask for help, and many believe it was fate. '.repeat(
+      28,
+    );
+
+  it('keeps a language set for the book, English included', () => {
+    expect(getPDFSpeechLang('en', turkishPage, true)).toBe('en');
+    expect(getPDFSpeechLang(undefined, turkishPage, true)).toBe('tr');
+  });
+
+  it('reads an English page that opens with a Chinese abstract in English', () => {
+    expect(detectLanguage(chineseAbstract + englishBody)).toBe('zh');
+    expect(getPDFSpeechLang('en', chineseAbstract + englishBody)).toBe('en');
+  });
+
+  it('reads a Chinese page that opens with an English abstract in Chinese', () => {
+    const englishAbstract = englishBody.slice(0, 700);
+    expect(getPDFSpeechLang('en', englishAbstract + chineseAbstract.repeat(2))).toBe('zh');
+  });
+
+  it('does not count links as text', () => {
+    const links = 'https://www.example.com/news/articles/12/index.html?ref=home&lang=cn '.repeat(
+      12,
+    );
+    expect(getPDFSpeechLang('en', chineseAbstract.slice(0, 120) + links)).toBe('zh');
+  });
+
+  it('reads a page with little text by its script', () => {
+    expect(getPDFSpeechLang('en', '\u7ea2\u697c\u68a6 \u66f9\u96ea\u82b9')).toBe('zh');
+    const link = 'https://www.example.com/books/123.html';
+    expect(getPDFSpeechLang('en', `\u7ea2\u697c\u68a6 \u66f9\u96ea\u82b9 ${link}`)).toBe('zh');
   });
 });

@@ -28,7 +28,7 @@ export interface TTSCacheStore {
   // Section manifest hooks (see the pack-compaction design): ordered mark
   // labels per section, and the observed synthesis key per sentence ordinal.
   registerSectionMarks?(section: number, marks: string[]): Promise<void>;
-  recordMarkKey?(section: number, ordinal: number, key: string): Promise<void>;
+  recordMarkKey?(section: number, ordinal: number, key: string, leadKeys?: string[]): Promise<void>;
   // Force completed sections to compact into packs now (and push if sync is
   // on), rather than waiting for the debounced timer. Used by downloads.
   // Returns the pack count (SqliteTTSCacheStore) or void (BookTTSCacheStore).
@@ -36,9 +36,9 @@ export interface TTSCacheStore {
   // Per-section download status + total size, for the podcast UI.
   getSectionStatuses?(): Promise<Map<number, { total: number; recorded: number; packed: boolean }>>;
   // Per-ordinal audio durations (seconds) of a section's cached sentences for
-  // one voice, boundary-derived without reading audio. Feeds the timeline's
+  // these voices, boundary-derived without reading audio. Feeds the timeline's
   // duration hydration so downloaded chapters report a measured timeline.
-  getSectionDurations?(section: number, voice: string): Promise<Map<number, number>>;
+  getSectionDurations?(section: number, ...voices: string[]): Promise<Map<number, number>>;
   totalCacheBytes?(): Promise<number>;
   // Flush and release backing resources (the per-book database handle).
   close?(): Promise<void>;
@@ -53,14 +53,23 @@ export class CachingProvider implements SpeechProvider {
   // Dedups whole get-or-synthesize flows: the playback scheduler and the
   // preloader routinely race the same sentence.
   readonly #inflight = new Map<string, Promise<SpeechSynthesisResult>>();
+  readonly groupVoices?: SpeechProvider['groupVoices'];
+  readonly compareVoices?: SpeechProvider['compareVoices'];
 
   constructor(inner: SpeechProvider, store: TTSCacheStore) {
     this.#inner = inner;
     this.#store = store;
+    if (inner.groupVoices) this.groupVoices = inner.groupVoices.bind(inner);
+    if (inner.compareVoices) this.compareVoices = inner.compareVoices.bind(inner);
   }
 
   get id(): string {
     return this.#inner.id;
+  }
+
+  #key(req: SpeechSynthesisRequest): string {
+    const scope = this.#inner.cacheScope?.(req);
+    return computeTTSCacheKey(scope ? `${this.#inner.id}#${scope}` : this.#inner.id, req);
   }
 
   get label(): string {
@@ -83,6 +92,10 @@ export class CachingProvider implements SpeechProvider {
     return this.#inner.pickDefaultVoice?.(voices);
   }
 
+  replacementVoiceId(voiceId: string): string | undefined {
+    return this.#inner.replacementVoiceId?.(voiceId);
+  }
+
   async synthesize(
     req: SpeechSynthesisRequest,
     signal: AbortSignal,
@@ -90,7 +103,7 @@ export class CachingProvider implements SpeechProvider {
     if (this.#inner.cacheable === false) {
       return this.#inner.synthesize(req, signal);
     }
-    const key = computeTTSCacheKey(this.#inner.id, req);
+    const key = this.#key(req);
     const pending = this.#inflight.get(key);
     if (pending) {
       // Joiners get their own buffer: decodeAudioData detaches its input.
@@ -139,14 +152,23 @@ export class CachingProvider implements SpeechProvider {
     });
   }
 
-  // The sentence at this ordinal audibly played from this synthesis request;
-  // record its cache key so the section can compact once fully covered.
-  recordMark(section: number, ordinal: number, req: SpeechSynthesisRequest): void {
+  // The sentence at this ordinal audibly played from these synthesis requests
+  // (several when a tag or a character's voice splits it); record their cache
+  // keys so the section can compact once fully covered.
+  recordMark(
+    section: number,
+    ordinal: number,
+    req: SpeechSynthesisRequest | SpeechSynthesisRequest[],
+  ): void {
     if (this.#inner.cacheable === false) return;
-    const key = computeTTSCacheKey(this.#inner.id, req);
-    void this.#store.recordMarkKey?.(section, ordinal, key).catch((err) => {
-      console.warn('TTS cache mark recording failed', err);
-    });
+    const reqs = Array.isArray(req) ? req : [req];
+    if (!reqs.length) return;
+    const keys = reqs.map((r) => this.#key(r));
+    void this.#store
+      .recordMarkKey?.(section, ordinal, keys.at(-1)!, keys.slice(0, -1))
+      .catch((err) => {
+        console.warn('TTS cache mark recording failed', err);
+      });
   }
 
   async compact(): Promise<void> {
@@ -159,9 +181,9 @@ export class CachingProvider implements SpeechProvider {
     return (await this.#store.getSectionStatuses?.()) ?? new Map();
   }
 
-  async getSectionDurations(section: number, voice: string): Promise<Map<number, number>> {
+  async getSectionDurations(section: number, ...voices: string[]): Promise<Map<number, number>> {
     try {
-      return (await this.#store.getSectionDurations?.(section, voice)) ?? new Map();
+      return (await this.#store.getSectionDurations?.(section, ...voices)) ?? new Map();
     } catch (err) {
       console.warn('TTS cache duration read failed', err);
       return new Map();

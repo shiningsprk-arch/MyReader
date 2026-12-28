@@ -10,8 +10,7 @@ import {
 const sentence = (ordinal: number, text: string): DownloadableSentence => ({
   ordinal,
   label: `0:s${ordinal}`,
-  lang: 'en',
-  text,
+  parts: [{ lang: 'en', text }],
 });
 
 describe('TTSDownloader', () => {
@@ -34,7 +33,8 @@ describe('TTSDownloader', () => {
       registerSectionManifest(section, labels) {
         this.manifests.push({ section, labels });
       },
-      warmSentence: vi.fn().mockImplementation(async (section, ordinal, _lang, text) => {
+      warmSentence: vi.fn().mockImplementation(async (section, ordinal, parts) => {
+        const text = parts.map((part: { text: string }) => part.text).join('');
         warmer.warmed.push({ section, ordinal, text });
         return !warmFails.has(text);
       }),
@@ -107,7 +107,8 @@ describe('TTSDownloader', () => {
     enumerated[0] = [sentence(0, 'a')];
     enumerated[1] = [sentence(0, 'b')];
     const controller = new AbortController();
-    warmer.warmSentence = vi.fn().mockImplementation(async (section, ordinal, _l, text) => {
+    warmer.warmSentence = vi.fn().mockImplementation(async (section, ordinal, parts) => {
+      const text = parts.map((part: { text: string }) => part.text).join('');
       warmer.warmed.push({ section, ordinal, text });
       controller.abort(); // abort mid-first-section
       return true;

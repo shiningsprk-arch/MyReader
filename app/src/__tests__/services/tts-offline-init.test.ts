@@ -37,11 +37,9 @@ const noopStore = {
 };
 vi.mock('@/services/tts/providers/bookCacheStore', () => ({
   getTTSCacheConfig: vi.fn(() => ({ enabled: cacheEnabled, budgetMB: 200 })),
-  BookTTSCacheStore: class {
-    get = noopStore.get;
-    put = noopStore.put;
-    close = noopStore.close;
-  },
+  createBookTTSCacheStore: vi.fn((appService: unknown, _getBookHash: () => string | null) =>
+    appService && cacheEnabled ? { ...noopStore } : null,
+  ),
 }));
 
 import { EdgeTTSClient } from '@/services/tts/EdgeTTSClient';

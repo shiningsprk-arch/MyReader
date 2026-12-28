@@ -17,6 +17,8 @@ interface SubPageHeaderProps {
   onBack: () => void;
   /** Optional trailing content (e.g. Edit / Delete toggles). */
   rightSlot?: React.ReactNode;
+  /** The parent label is content, such as a character's name. */
+  parentIsContent?: boolean;
 }
 
 /**
@@ -38,6 +40,7 @@ const SubPageHeader: React.FC<SubPageHeaderProps> = ({
   description,
   onBack,
   rightSlot,
+  parentIsContent,
 }) => {
   return (
     <div className={clsx(description ? 'mb-6' : 'mb-4', 'px-4')}>
@@ -48,7 +51,9 @@ const SubPageHeader: React.FC<SubPageHeaderProps> = ({
             onClick={onBack}
             className='hover:text-primary transition-colors duration-150 focus-visible:underline focus-visible:outline-none'
           >
-            {parentLabel}
+            <span className='block truncate' dir={parentIsContent ? 'auto' : undefined}>
+              {parentLabel}
+            </span>
           </button>
           <MdChevronRight
             aria-hidden='true'

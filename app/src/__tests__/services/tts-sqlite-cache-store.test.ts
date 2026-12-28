@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { NodeDatabaseService } from '@/services/database/nodeDatabaseService';
 import { SqliteTTSCacheStore } from '@/services/tts/providers/sqliteCacheStore';
@@ -84,5 +84,73 @@ describe('SqliteTTSCacheStore', () => {
     const got = await reopened.get('key1');
     expect(got).not.toBeNull();
     expect(got!.boundaries).toEqual(BOUNDARIES);
+  });
+});
+
+describe('SqliteTTSCacheStore split sentences in character voices', () => {
+  let db: NodeDatabaseService;
+
+  beforeEach(async () => {
+    db = await NodeDatabaseService.open(':memory:');
+  });
+
+  const makeStore = (budgetBytes: number) => {
+    let now = 1_000;
+    return new SqliteTTSCacheStore(db, { budgetBytes, now: () => now++ });
+  };
+
+  const putDurations = async (
+    store: SqliteTTSCacheStore,
+    durations: Record<string, number>,
+    voice = 'v',
+  ) => {
+    for (const [key, durationMs] of Object.entries(durations)) {
+      await store.put(key, { ...entry(4), durationMs }, { voice });
+    }
+  };
+
+  test('a sentence stored in parts lasts as long as all of them', async () => {
+    const store = makeStore(1024 * 1024);
+    await store.registerSectionMarks(5, ['0:0', '1:0', '2:0', '3:0']);
+    await putDurations(store, { kTag: 1000, kStay: 2000, kNo: 4000 });
+    await putDurations(store, { kGo: 3000, kYes: 5000 }, 'tom');
+    await store.recordMarkKey(5, 0, 'kTag', ['kGo']);
+    await store.recordMarkKey(5, 1, 'kStay');
+    // Its first part is stored no more.
+    await store.recordMarkKey(5, 2, 'kNo', ['kGone']);
+    await store.recordMarkKey(5, 3, 'kYes', ['kTag']);
+    expect(await store.getSectionDurations(5, 'v')).toEqual(
+      new Map([
+        [0, 4],
+        [1, 2],
+      ]),
+    );
+    // One can end in a character's voice.
+    expect(await store.getSectionDurations(5, 'v', 'tom')).toEqual(
+      new Map([
+        [0, 4],
+        [1, 2],
+        [3, 6],
+      ]),
+    );
+  });
+
+  test('a sentence being stored again lasts as long as before or after, not in between', async () => {
+    const store = makeStore(1024 * 1024);
+    await store.registerSectionMarks(5, ['0:0']);
+    await putDurations(store, { kGo: 1000, kTag: 1000, kGoNow: 3000, kTagNow: 5000 });
+    await store.recordMarkKey(5, 0, 'kTag', ['kGo']);
+    const execute = db.execute.bind(db);
+    const lengths: unknown[] = [];
+    const reads: Promise<unknown>[] = [];
+    vi.spyOn(db, 'execute').mockImplementation(async (...args) => {
+      const result = await execute(...args);
+      reads.push(store.getSectionDurations(5, 'v').then((map) => lengths.push(map.get(0))));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return result;
+    });
+    await store.recordMarkKey(5, 0, 'kTagNow', ['kGoNow']);
+    await Promise.all(reads);
+    expect(new Set(lengths)).toEqual(new Set([8]));
   });
 });

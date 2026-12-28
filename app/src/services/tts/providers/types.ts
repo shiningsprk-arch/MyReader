@@ -14,7 +14,7 @@
 //   simply degrade word highlighting to sentence highlighting.
 
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
-import type { TTSVoice } from '../types';
+import type { TTSVoice, TTSVoicesGroup } from '../types';
 
 export interface SpeechSynthesisRequest {
   lang: string;
@@ -41,6 +41,16 @@ export class SpeechSynthesisPermanentError extends Error {
   }
 }
 
+// A failure that ends the whole session (or download): retrying or skipping
+// cannot help, e.g. the key is refused or the URL or model is wrong. The
+// buffered client stops at once instead of retrying or skipping ahead.
+export class SpeechSynthesisFatalError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'SpeechSynthesisFatalError';
+  }
+}
+
 export interface SpeechProvider {
   // Stable identifier: persisted voice/client preferences and cache
   // namespaces key off it, so renaming one is a migration.
@@ -55,11 +65,24 @@ export interface SpeechProvider {
   // Engine-specific default-voice policy for a language's candidate list
   // (already filtered and sorted); return undefined to accept the first.
   pickDefaultVoice?(voices: TTSVoice[]): string | undefined;
+  // A voice id no longer offered, mapped to the one that replaced it.
+  replacementVoiceId?(voiceId: string): string | undefined;
+  // The order the picker lists a language's voices in. Absent: the reader's
+  // locale first, then by name.
+  compareVoices?(a: TTSVoice, b: TTSVoice): number;
+  // Multilingual voices, offered whatever the book's language, in groups the
+  // picker shows separately (one per configured service). Absent: one group
+  // of the voices that match the book's language.
+  groupVoices?(voices: TTSVoice[]): Omit<TTSVoicesGroup, 'disabled'>[];
   // Last-resort voice when nothing matched and no voice was ever selected.
   readonly fallbackVoiceId?: string;
   // Whether synthesized audio may be persisted. Some services forbid
   // storing their output; CachingProvider bypasses the store when false.
   readonly cacheable?: boolean;
+  // Settings outside the request that change the audio for the same voice
+  // (a user-edited model or style prompt): part of the cache key, so editing
+  // them never replays audio made under the old settings.
+  cacheScope?(req: SpeechSynthesisRequest): string;
   // Release provider resources (network handles, cache databases) when the
   // owning client shuts down.
   shutdown?(): Promise<void>;

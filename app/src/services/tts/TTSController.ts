@@ -1,27 +1,35 @@
 import { FoliateView } from '@/types/view';
 import { AppService } from '@/types/system';
-import { filterSSMLWithLang, parseSSMLMarks } from '@/utils/ssml';
+import { filterSSMLWithLang, parseSSMLLang, parseSSMLMarks, unescapeXMLText } from '@/utils/ssml';
+import { applyRoleVoices } from './roleVoices';
 import { Overlayer } from 'foliate-js/overlayer.js';
 import {
+  MULTILINGUAL_LANG,
   TTSGranularity,
   TTSHighlightGranularity,
   TTSHighlightOptions,
   TTSMark,
+  TTSRoles,
   TTSVoice,
 } from './types';
 import { createRejectFilter } from '@/utils/node';
 import { WebSpeechClient } from './WebSpeechClient';
 import { NativeTTSClient } from './NativeTTSClient';
 import { EdgeTTSClient } from './EdgeTTSClient';
+import { BufferedTTSClient } from './BufferedTTSClient';
+import { createBookTTSCacheStore } from './providers/bookCacheStore';
+import { CachingProvider } from './providers/cache';
+import { OpenAICompatibleSpeechProvider } from './providers/openaiCompatible';
+import type { CustomTTSService } from '@/types/customTTS';
 import { SectionTimeline, TimelineSentence } from './SectionTimeline';
 import { hydrateProvisionalDurations } from './ttsDuration';
-import { DownloadableSentence, SectionEnumerator, TTSDownloader } from './TTSDownloader';
+import { SectionEnumerator, SentencePart, TTSDownloader } from './TTSDownloader';
 import { TTSDocumentProvider } from './ttsDocumentProvider';
 import { isChunkDocument } from './ttsContent';
 import { TTSUtils } from './TTSUtils';
 import { TTSClient } from './TTSClient';
 import { startAudioKeepAlive, stopAudioKeepAlive } from './WebAudioPlayer';
-import { isValidLang } from '@/utils/lang';
+import { isSameLang, isValidLang, speechLangCode } from '@/utils/lang';
 import {
   computeWordOffsets,
   getTextSubRange,
@@ -74,6 +82,7 @@ export interface TTSViewBindings {
   preprocessCallback?: (ssml: string) => Promise<string>;
   onSectionChange?: (sectionIndex: number) => Promise<void>;
   documentProvider?: TTSDocumentProvider;
+  getRoles?: () => TTSRoles | undefined;
 }
 
 // Node filter shared by the live TTS instance and the timeline enumeration —
@@ -109,6 +118,8 @@ const createTTSNodeFilter = () =>
 // stop/init overhead allows, which reads as no pause at all.
 export const DEFAULT_PARAGRAPH_GAP_SEC = 0.3;
 
+type SpokenPart = { offset: number; text: string; range: Range; wordsFrom: number };
+
 export class TTSController extends EventTarget {
   appService: AppService | null = null;
   view: FoliateView;
@@ -118,6 +129,10 @@ export class TTSController extends EventTarget {
   isAuthenticated: boolean = false;
   preprocessCallback?: (ssml: string) => Promise<string>;
   onSectionChange?: (sectionIndex: number) => Promise<void>;
+  // The book's characters, asked for each paragraph so an edit applies to the
+  // next one. #roles are the last it gave, for reading on without a view.
+  getRoles?: () => TTSRoles | undefined;
+  #roles?: TTSRoles;
   #paragraphGapSec: number = DEFAULT_PARAGRAPH_GAP_SEC;
   #nossmlCnt: number = 0;
   // Consecutive native-TTS utterances that ended in a terminal 'error' without
@@ -146,6 +161,12 @@ export class TTSController extends EventTarget {
   #speakWordBaseRange: Range | null = null;
   #speakWordOffsets: (TTSWordOffset | null)[] = [];
   #speakWordRanges: (Range | null | undefined)[] = [];
+  // The part of a sentence being spoken, and where in the sentence's text its
+  // words start.
+  #speakPart?: SpokenPart;
+  // The mark dispatchSpeakMark last set on the live TTS, so a look-ahead that
+  // steps the TTS can put the sentence being read back.
+  #lastDispatchedMarkName?: string;
   #suppressMarkHighlight = false;
   // True while the current chunk is highlighted word-by-word, with the most
   // recently highlighted word range. Lets re-highlights (e.g. on page relocate)
@@ -182,11 +203,20 @@ export class TTSController extends EventTarget {
   ttsClient: TTSClient;
   ttsWebClient: TTSClient;
   ttsEdgeClient: EdgeTTSClient;
+  // The user's own OpenAI-compatible services (BYOK): never the default engine,
+  // only chosen by picking one of its voices.
+  ttsCustomClient: BufferedTTSClient;
+  // Supplied by the reader (setCustomTTSServices) so the controller stays free
+  // of store imports.
+  #customTTSServices: () => CustomTTSService[] = () => [];
   ttsNativeClient: TTSClient | null = null;
   ttsWebVoices: TTSVoice[] = [];
   ttsEdgeVoices: TTSVoice[] = [];
+  ttsCustomVoices: TTSVoice[] = [];
   ttsNativeVoices: TTSVoice[] = [];
   ttsTargetLang: string = '';
+  // The clients whose init succeeded, in priority order.
+  #availableClients: TTSClient[] = [];
 
   options: TTSHighlightOptions = { style: 'highlight', color: 'gray' };
 
@@ -199,7 +229,23 @@ export class TTSController extends EventTarget {
   ) {
     super();
     this.ttsWebClient = new WebSpeechClient(this);
-    this.ttsEdgeClient = new EdgeTTSClient(this, appService);
+    // One per-book cache store for every synthetic engine: they share the
+    // book's cache.db. The book key lands on the controller in init(), after
+    // this constructor, hence the lazy resolver.
+    const cacheStore = createBookTTSCacheStore(
+      appService,
+      () => this.bookKey?.split('-')[0] || null,
+    );
+    this.ttsEdgeClient = new EdgeTTSClient(this, appService, cacheStore);
+    const customProvider = new OpenAICompatibleSpeechProvider(
+      () => this.#customTTSServices(),
+      async () => true,
+    );
+    this.ttsCustomClient = new BufferedTTSClient(
+      cacheStore ? new CachingProvider(customProvider, cacheStore) : customProvider,
+      this,
+      appService,
+    );
     // Native TTS is backed by Android TextToSpeech and iOS AVSpeechSynthesizer.
     // TODO: implement native TTS client for desktop platforms.
     if (appService?.isAndroidApp || appService?.isIOSApp) {
@@ -296,6 +342,8 @@ export class TTSController extends EventTarget {
     // viewSettings). Severed here, rebound by attachView.
     this.preprocessCallback = undefined;
     this.onSectionChange = undefined;
+    this.#roles = this.getRoles?.() ?? this.#roles;
+    this.getRoles = undefined;
   }
 
   // Adopt a freshly mounted view without touching in-flight audio. Async prep
@@ -321,7 +369,10 @@ export class TTSController extends EventTarget {
       const matches = contents.filter((content) => content.index === sectionIndex);
       const liveDoc =
         matches.length === 1 && !isChunkDocument(matches[0]!.doc) ? matches[0]!.doc : undefined;
-      if (liveDoc) return liveDoc;
+      if (liveDoc) {
+        this.#setPDFTextLang(liveDoc);
+        return liveDoc;
+      }
       const section = view.book.sections?.[sectionIndex];
       const doc =
         (await bindings.documentProvider?.createSectionDocument(sectionIndex)) ??
@@ -330,6 +381,7 @@ export class TTSController extends EventTarget {
       // document already carries; otherwise non-English chapters lose lang
       // and voice selection degrades.
       if (doc) this.#ensureSectionLang(doc);
+      if (doc) this.#setPDFTextLang(doc);
       return doc;
     };
 
@@ -380,6 +432,7 @@ export class TTSController extends EventTarget {
     this.bookKey = bindings.bookKey;
     this.preprocessCallback = bindings.preprocessCallback;
     this.onSectionChange = bindings.onSectionChange;
+    this.getRoles = bindings.getRoles;
     this.#documentProvider = bindings.documentProvider ?? null;
     this.#attached = true;
     this.#ttsSectionIndex = sectionIndex;
@@ -391,7 +444,18 @@ export class TTSController extends EventTarget {
         // doc (compareBoundaryPoints throws cross-document).
         const cfi = view.getCFI(sectionIndex, lastRange);
         const anchored = view.resolveCFI(cfi).anchor(doc);
-        if (anchored) newTts.from(anchored); // position the iterator; discard SSML
+        const ssml = anchored ? newTts.from(anchored) : undefined;
+        // A sentence can go on in another voice: keep the current part's range
+        // in the new document when the view is replaced between its parts.
+        if (ssml && this.#speakPart) {
+          const mark = parseSSMLMarks(ssml).marks[0];
+          if (mark) {
+            this.#suppressMarkHighlight = true;
+            const range = newTts.setMark(mark.name);
+            this.#suppressMarkHighlight = false;
+            if (range) this.#speakPart = { ...this.#speakPart, range };
+          }
+        }
       } catch (err) {
         console.warn('[TTS] attachView re-seed failed', err);
       }
@@ -490,6 +554,26 @@ export class TTSController extends EventTarget {
       }
       return ok;
     };
+    const initCustom = async (): Promise<boolean> => {
+      let ok = false;
+      try {
+        ok = await this.ttsCustomClient.init();
+      } catch (err) {
+        console.warn('TTS custom client init failed:', err);
+      }
+      if (this.#shuttingDown) {
+        if (ok) await this.ttsCustomClient.shutdown().catch(() => {});
+        return false;
+      }
+      if (ok) {
+        try {
+          this.ttsCustomVoices = await this.ttsCustomClient.getAllVoices();
+        } catch (err) {
+          console.warn('TTS custom client voice list failed:', err);
+        }
+      }
+      return ok;
+    };
 
     // A remembered device-engine choice must not wait on the Edge network
     // probe (or the WebSpeech voice wait): those can take seconds — or hang on
@@ -499,7 +583,10 @@ export class TTSController extends EventTarget {
     if (nativePreferred) {
       const edgeReady = initEdge();
       const webReady = initWeb();
-      const secondaryInit = Promise.allSettled([edgeReady, webReady]).then(() => undefined);
+      const customReady = initCustom();
+      const secondaryInit = Promise.allSettled([edgeReady, webReady, customReady]).then(
+        () => undefined,
+      );
       this.#secondaryInit = secondaryInit;
       if (await initNative()) {
         if (this.#shuttingDown) return;
@@ -535,7 +622,13 @@ export class TTSController extends EventTarget {
       availableClients.push(this.ttsWebClient);
     }
     if (this.#shuttingDown) return;
+    // Last: a custom service is never the default, only a remembered choice.
+    if (await initCustom()) {
+      availableClients.push(this.ttsCustomClient);
+    }
+    if (this.#shuttingDown) return;
     this.ttsClient = availableClients[0] || this.ttsWebClient;
+    this.#availableClients = availableClients;
     if (preferredClientName) {
       const preferredClient = availableClients.find(
         (client) => client.name === preferredClientName,
@@ -584,6 +677,13 @@ export class TTSController extends EventTarget {
       html.setAttribute('lang', this.ttsLang);
       html.setAttribute('xml:lang', this.ttsLang);
     }
+  }
+
+  // pdf.js marks a page it draws as English, and its copy made for TTS has the
+  // book's language: split both into sentences in the language they are read in.
+  #setPDFTextLang(doc: Document) {
+    const textLayer = doc.querySelector<HTMLElement>('.textLayer');
+    if (textLayer && this.ttsLang) textLayer.lang = parseSSMLLang('', this.ttsLang);
   }
 
   #getHighlighter() {
@@ -638,6 +738,11 @@ export class TTSController extends EventTarget {
     this.#highlightGranularity = granularity;
   }
 
+  // The user's enabled custom TTS services, read live; set before init().
+  setCustomTTSServices(getServices: () => CustomTTSService[]) {
+    this.#customTTSServices = getServices;
+  }
+
   async initViewTTS(index?: number) {
     if (this.#ttsSectionIndex === -1) {
       const fromSectionIndex = (index || this.#getPrimaryContent()?.index) ?? 0;
@@ -684,6 +789,7 @@ export class TTSController extends EventTarget {
     // Don't mutate a live rendered document; only documents built for TTS
     // need the language fallback.
     if (!liveDoc) this.#ensureSectionLang(doc);
+    this.#setPDFTextLang(doc);
     if (this.#isSuperseded(epoch)) return 'superseded';
 
     const { TTS } = await import('foliate-js/tts.js');
@@ -727,11 +833,17 @@ export class TTSController extends EventTarget {
     return 'ok';
   }
 
-  // Build (or return) the virtual timeline for the current section. Edge-only:
-  // it is the only client with measurable audio durations and a chunk clock.
-  // Callers invoke this off the playback path (panel poll, media session).
+  // Build (or return) the virtual timeline for the current section, for any
+  // client with a measurable audio clock. Callers invoke this off the playback
+  // path (panel poll, media session, downloads).
   async ensureTimeline(): Promise<SectionTimeline | null> {
-    if (this.ttsClient !== this.ttsEdgeClient) return null;
+    if (
+      this.ttsClient === this.ttsWebClient ||
+      this.ttsClient === this.ttsNativeClient ||
+      !this.ttsClient.getCapabilities().mediaClock
+    ) {
+      return null;
+    }
     if (this.#sectionTimeline && this.#timelineSectionIndex === this.#ttsSectionIndex) {
       return this.#sectionTimeline;
     }
@@ -778,7 +890,11 @@ export class TTSController extends EventTarget {
     sectionIndex: number,
   ): Promise<void> {
     try {
-      const durations = await this.ttsClient.getSectionDurations?.(sectionIndex);
+      const roles = this.getRoles?.() ?? this.#roles;
+      const roleVoices = roles?.enabled
+        ? roles.characters.flatMap(({ voices }) => Object.values(voices))
+        : [];
+      const durations = await this.ttsClient.getSectionDurations?.(sectionIndex, roleVoices);
       if (!durations?.size) return;
       // A section change or voice switch rebuilt the timeline meanwhile.
       if (this.#sectionTimeline !== timeline) return;
@@ -823,54 +939,41 @@ export class TTSController extends EventTarget {
             html.setAttribute('lang', this.ttsLang);
             html.setAttribute('xml:lang', this.ttsLang);
           }
-          const { TTS, getSentences } = await import('foliate-js/tts.js');
+          this.#setPDFTextLang(doc);
+          const { TTS } = await import('foliate-js/tts.js');
           const { textWalker } = await import('foliate-js/text-walker.js');
           const nodeFilter = createTTSNodeFilter();
           let granularity: TTSGranularity = this.view.language.isCJK ? 'sentence' : 'word';
           const supported = edge.getGranularities();
           if (!supported.includes(granularity)) granularity = supported[0]!;
 
-          // getSentences enumerates EVERY segment; parseSSMLMarks drops the
-          // ones that carry no speech (punctuation- or symbol-only lines like
-          // "* * *", empty separators). The manifest must count only the
-          // recordable sentences, or a section with any such separator can
-          // never complete. Filter getSentences by the same rule so the
-          // meaningful segments line up 1:1 with the marks.
-          const isSpeakable = (text: string) => {
-            const trimmed = text.trim();
-            return trimmed.length > 0 && !/^[\p{P}\p{S}]+$/u.test(trimmed);
-          };
-          const speakableSegs: { blockIndex: number; markName: string }[] = [];
-          for (const entry of getSentences(doc, textWalker, nodeFilter, granularity)) {
-            if (isSpeakable(entry.range.toString())) {
-              speakableSegs.push({ blockIndex: entry.blockIndex, markName: entry.markName });
-            }
-          }
-          // Per-sentence language + preprocessed text: identical to what
-          // playback synthesizes, so the computed cache keys match. A no-op
-          // highlighter: this throwaway instance only generates SSML and must
-          // never draw on the live view.
+          // Per-sentence parts and language: identical to what playback
+          // synthesizes, so the computed cache keys match. Marks sharing a
+          // name are one sentence's parts (a tag or a character's voice splits
+          // it). A no-op highlighter: this throwaway instance only generates
+          // SSML and must never draw on the live view.
           const tts = new TTS(doc, textWalker, nodeFilter, () => {}, granularity);
-          const marks: { language: string; text: string }[] = [];
+          const sentences = new Map<string, SentencePart[]>();
           let raw = tts.start();
-          while (raw) {
+          for (let blockIndex = 0; raw; blockIndex++) {
             const ssml = await this.#preprocessSSML(raw);
-            if (ssml) marks.push(...parseSSMLMarks(ssml, this.ttsLang || 'en').marks);
+            for (const mark of ssml ? parseSSMLMarks(ssml, this.ttsLang || 'en').marks : []) {
+              const label = `${blockIndex}:${mark.name}`;
+              const part: SentencePart = {
+                lang: mark.language,
+                text: mark.text,
+                voice: mark.voice,
+              };
+              sentences.set(label, [...(sentences.get(label) ?? []), part]);
+            }
             raw = tts.next();
           }
-          // Pair speakable segments with marks in reading order; contiguous
-          // ordinals so the manifest is exactly what gets recorded.
-          const n = Math.min(speakableSegs.length, marks.length);
-          const out: DownloadableSentence[] = [];
-          for (let i = 0; i < n; i++) {
-            out.push({
-              ordinal: i,
-              label: `${speakableSegs[i]!.blockIndex}:${speakableSegs[i]!.markName}`,
-              lang: marks[i]!.language,
-              text: marks[i]!.text,
-            });
-          }
-          return out;
+          // Contiguous ordinals so the manifest is exactly what gets recorded.
+          return [...sentences].map(([label, parts], ordinal) => ({
+            ordinal,
+            label,
+            parts,
+          }));
         } catch (err) {
           console.warn('TTS download enumeration failed for section', sectionIndex, err);
           return null;
@@ -906,6 +1009,7 @@ export class TTSController extends EventTarget {
   // client (same as supportsPlaybackInfo/supportsGapControl's comparison).
   setSentenceGap(sec: number): void {
     this.ttsEdgeClient.setSentenceGap(sec);
+    this.ttsCustomClient.setSentenceGap(sec);
   }
 
   // Universal (not Edge-only) paragraph-to-paragraph gap. See
@@ -1134,6 +1238,7 @@ export class TTSController extends EventTarget {
     // If async gaps exist between next()/prev() calls, a concurrent #speak()
     // can dispatch marks against the wrong #ranges, causing incorrect highlights
     // and accidental page turns.
+    const reading = tts.getLastRange?.();
     const rawSsmls: string[] = [];
     for (let i = 0; i < count; i++) {
       const ssml = tts.next();
@@ -1142,6 +1247,13 @@ export class TTSController extends EventTarget {
     }
     for (let i = 0; i < rawSsmls.length; i++) {
       tts.prev();
+    }
+    // next() and prev() forget the sentence being read; put it back so the
+    // reading stays where it was.
+    if (reading && this.#lastDispatchedMarkName) {
+      this.#suppressMarkHighlight = true;
+      tts.setMark(this.#lastDispatchedMarkName);
+      this.#suppressMarkHighlight = false;
     }
 
     const ssmls: string[] = [];
@@ -1153,10 +1265,56 @@ export class TTSController extends EventTarget {
     await Promise.all(ssmls.map((ssml) => this.preloadSSML(ssml, new AbortController().signal)));
   }
 
+  // What its paragraph says ahead of SSML that starts partway through it (Play
+  // after a pause, or one sentence at a time). Whose line it is can depend on
+  // that. foliate gives a whole paragraph only on moving to it, so step off
+  // this one and back, and return to the sentence being read.
+  #textBefore(ssml: string): string {
+    const rest = ssml.slice(ssml.indexOf('<mark'));
+    const name = /^<mark name="([^"]+)"/.exec(rest)?.[1];
+    const tts = this.#getTts();
+    if (!name || name === '0' || !tts) return '';
+    const reading = tts.getLastRange();
+    const paragraph = tts.next() ? tts.prev() : tts.prev() ? tts.next() : tts.start();
+    if (reading) {
+      this.#suppressMarkHighlight = true;
+      tts.setMark(name);
+      this.#suppressMarkHighlight = false;
+    }
+    // The text between the tags, never rendered.
+    const textOf = (part: string) =>
+      unescapeXMLText(
+        this.#readAloudText(part)
+          .split(/<[^>]*>/)
+          .join(''),
+      );
+    const all = textOf(paragraph ?? '');
+    const ahead = textOf(ssml);
+    return all.endsWith(ahead) ? all.slice(0, all.length - ahead.length) : '';
+  }
+
+  // The text of an SSML that is read, as the book has it.
+  #readAloudText(ssml: string) {
+    const text = ssml.replace(/<emphasis[^>]*>([^<]+)<\/emphasis>/g, '$1');
+    return this.ttsTargetLang ? filterSSMLWithLang(text, this.ttsTargetLang) : text;
+  }
+
   async #preprocessSSML(ssml?: string) {
     if (!ssml) return;
+    if (this.getRoles) this.#roles = this.getRoles();
+    const characters = this.#roles?.enabled ? this.#roles.characters : undefined;
+    const before = characters ? this.#textBefore(ssml) : '';
+    ssml = ssml.replace(/<emphasis[^>]*>([^<]+)<\/emphasis>/g, '$1');
+
+    // Speakers come from the text that is read, and before the dashes some
+    // languages set dialogue with are replaced.
+    if (characters) {
+      if (this.ttsTargetLang) ssml = filterSSMLWithLang(ssml, this.ttsTargetLang);
+      const lang = this.ttsTargetLang || parseSSMLLang(ssml, this.ttsLang);
+      ssml = applyRoleVoices(ssml, characters, speechLangCode(lang), before);
+    }
+
     ssml = ssml
-      .replace(/<emphasis[^>]*>([^<]+)<\/emphasis>/g, '$1')
       .replace(/[–—]/g, ',')
       .replace('<break/>', ' ')
       .replace(/\.{3,}/g, '   ')
@@ -1164,7 +1322,7 @@ export class TTSController extends EventTarget {
       .replace(/\*/g, ' ')
       .replace(/·/g, ' ');
 
-    if (this.ttsTargetLang) {
+    if (this.ttsTargetLang && !characters) {
       ssml = filterSSMLWithLang(ssml, this.ttsTargetLang);
     }
 
@@ -1234,12 +1392,18 @@ export class TTSController extends EventTarget {
         const canSkipOnError = this.ttsClient === this.ttsNativeClient;
         const iter = await this.ttsClient.speak(ssml, signal);
         let lastCode;
+        let preloadedNext = false;
         for await (const { code } of iter) {
           if (signal.aborted) {
             resolve();
             return;
           }
           lastCode = code;
+          // Once this paragraph is audible, prepare the following ones.
+          if (!preloadedNext && !oneTime && this.state === 'playing') {
+            preloadedNext = true;
+            void this.preloadNextSSML();
+          }
         }
 
         if (lastCode === 'end' && this.state === 'playing' && !oneTime) {
@@ -1317,7 +1481,6 @@ export class TTSController extends EventTarget {
       })
       .catch((e) => this.error(e));
     if (!oneTime) {
-      this.preloadNextSSML();
       this.dispatchSpeakMark();
     }
   }
@@ -1342,7 +1505,6 @@ export class TTSController extends EventTarget {
       this.resume();
     }
     this.#speak(ssml);
-    this.preloadNextSSML();
   }
 
   async pause() {
@@ -1405,11 +1567,35 @@ export class TTSController extends EventTarget {
     } else {
       await this.#handleNavigationWithSSML(ssml, isPlaying);
     }
-    if (isPlaying && !byMark) this.preloadNextSSML();
   }
 
   async setLang(lang: string) {
     this.ttsLang = lang;
+    if (this.#ttsDoc) this.#setPDFTextLang(this.#ttsDoc);
+    // The engine chosen for this language (its default voice) wins over the
+    // global one.
+    const preferred = TTSUtils.getPreferredClientForLang(lang);
+    const candidates: TTSClient[] = [
+      ...this.#availableClients,
+      this.ttsEdgeClient,
+      this.ttsWebClient,
+      this.ttsCustomClient,
+      ...(this.ttsNativeClient ? [this.ttsNativeClient] : []),
+    ];
+    const languageClient = candidates.find(
+      (client) => client.name === preferred && client.initialized,
+    );
+    if (languageClient) this.ttsClient = languageClient;
+    // A custom service is a remembered choice, never a default: for a language
+    // it has no voice for, the default engine reads instead.
+    const speaks = (voices: TTSVoice[]) =>
+      voices.some(
+        (voice) =>
+          !voice.disabled && (voice.lang === MULTILINGUAL_LANG || isSameLang(voice.lang, lang)),
+      );
+    if (this.ttsClient === this.ttsCustomClient && !speaks(this.ttsCustomVoices)) {
+      this.ttsClient = this.ttsEdgeClient.initialized ? this.ttsEdgeClient : this.ttsWebClient;
+    }
     this.setPrimaryLang(lang);
   }
 
@@ -1419,6 +1605,7 @@ export class TTSController extends EventTarget {
     // language for their later SSML fallback behavior.
     this.ttsEdgeClient.setPrimaryLang(lang);
     this.ttsWebClient.setPrimaryLang(lang);
+    this.ttsCustomClient.setPrimaryLang(lang);
     this.ttsNativeClient?.setPrimaryLang(lang);
   }
 
@@ -1434,20 +1621,40 @@ export class TTSController extends EventTarget {
     const ttsWebVoices = await this.ttsWebClient.getVoices(lang);
     const ttsEdgeVoices = await this.ttsEdgeClient.getVoices(lang);
     const ttsNativeVoices = (await this.ttsNativeClient?.getVoices(lang)) ?? [];
+    // Services the user set up themselves come first, hidden when unavailable.
+    // A service whose list failed to load as Read Aloud started is asked again.
+    if (this.ttsCustomClient.initialized) {
+      this.ttsCustomVoices = await this.ttsCustomClient.refreshVoices();
+    }
+    const ttsCustomVoices = this.ttsCustomClient.initialized
+      ? (await this.ttsCustomClient.getVoices(lang)).filter((group) => group.voices.length > 0)
+      : [];
 
-    const voicesGroups = [...ttsNativeVoices, ...ttsEdgeVoices, ...ttsWebVoices];
+    const voicesGroups = [
+      ...ttsCustomVoices,
+      ...ttsNativeVoices,
+      ...ttsEdgeVoices,
+      ...ttsWebVoices,
+    ];
     return voicesGroups;
   }
 
   async setVoice(voiceId: string, lang: string) {
     this.state = 'setvoice-paused';
+    const useCustomTTS =
+      voiceId !== '' &&
+      this.ttsCustomClient.initialized &&
+      this.ttsCustomVoices.some((voice) => voice.id === voiceId && !voice.disabled);
     const useEdgeTTS = !!this.ttsEdgeVoices.find(
       (voice) => (voiceId === '' || voice.id === voiceId) && !voice.disabled,
     );
     const useNativeTTS = !!this.ttsNativeVoices.find(
       (voice) => (voiceId === '' || voice.id === voiceId) && !voice.disabled,
     );
-    if (useEdgeTTS) {
+    if (useCustomTTS) {
+      this.ttsClient = this.ttsCustomClient;
+      await this.ttsClient.setRate(this.ttsRate);
+    } else if (useEdgeTTS) {
       this.ttsClient = this.ttsEdgeClient;
       await this.ttsClient.setRate(this.ttsRate);
     } else if (useNativeTTS) {
@@ -1460,8 +1667,14 @@ export class TTSController extends EventTarget {
       this.ttsClient = this.ttsWebClient;
       await this.ttsClient.setRate(this.ttsRate);
     }
-    TTSUtils.setPreferredClient(this.ttsClient.name);
+    // Remembered for the book's language too, so it reads that language next time.
+    TTSUtils.setPreferredClient(this.ttsClient.name, this.ttsLang);
     TTSUtils.setPreferredVoice(this.ttsClient.name, lang, voiceId);
+    // A multilingual voice reads any language, but a voice picked earlier for
+    // the book's language comes first: replace that one too.
+    if (lang === MULTILINGUAL_LANG) {
+      TTSUtils.setPreferredVoice(this.ttsClient.name, this.ttsLang, voiceId);
+    }
     await this.ttsClient.setVoice(voiceId);
     // A different voice speaks at a different pace: re-estimate the timeline
     // under the new voice (measured durations are keyed per voice already).
@@ -1512,8 +1725,28 @@ export class TTSController extends EventTarget {
   // Returns where the mark landed on the section timeline (section index +
   // sentence ordinal) when a timeline exists, so the buffered client can
   // record the sentence's cache key against the section manifest.
+  // Where a later part of the sentence goes on: after the words already spoken,
+  // which can be in it too. Without word times, or when its last words aren't as
+  // on the page (“nineteen ninety” for 1990), all of the part's text was.
+  #endOfPart({ text, range, wordsFrom }: SpokenPart, words: (TTSWordOffset | null)[]): number {
+    const lastWord = words.at(-1);
+    if (lastWord) return lastWord.end;
+    const sentence = rangeTextExcludingInert(range);
+    const [part] = computeWordOffsets(sentence, [text], wordsFrom);
+    if (part) return part.end;
+    // Not found where the spoken text has other punctuation than the page's (a
+    // comma for a dash): as many letters on.
+    const letter = /[\p{L}\p{N}]/gu;
+    const count = text.match(letter)?.length ?? 0;
+    const last = [...sentence.slice(wordsFrom).matchAll(letter)].slice(0, count).at(-1);
+    return last ? wordsFrom + last.index + last[0].length : wordsFrom;
+  }
+
   dispatchSpeakMark(mark?: TTSMark): { sectionIndex: number; sentenceIndex: number } | null {
     let located: { sectionIndex: number; sentenceIndex: number } | null = null;
+    const last = this.#speakPart;
+    const lastWords = this.#speakWordOffsets;
+    this.#speakPart = undefined;
     this.#resetSpeakWords();
     this.dispatchEvent(new CustomEvent('tts-speak-mark', { detail: mark || { text: '' } }));
     if (mark && mark.name !== '-1') {
@@ -1528,6 +1761,20 @@ export class TTSController extends EventTarget {
           this.ttsClient.getCapabilities().wordBoundaries && this.#highlightGranularity === 'word';
         const range = this.#getTts()?.setMark(mark.name);
         this.#suppressMarkHighlight = false;
+        if (range) {
+          this.#lastDispatchedMarkName = mark.name;
+          const goesOn =
+            !!last &&
+            range.startContainer === last.range.startContainer &&
+            range.startOffset === last.range.startOffset &&
+            mark.offset > last.offset;
+          this.#speakPart = {
+            offset: mark.offset,
+            text: mark.text.trim(),
+            range,
+            wordsFrom: goesOn ? this.#endOfPart(last, lastWords) : 0,
+          };
+        }
         this.#speakWordsArmed = !!range;
         if (this.#sectionTimeline && range) {
           // Keep the timeline honest as measurements land, then locate the
@@ -1642,7 +1889,7 @@ export class TTSController extends EventTarget {
     if (!range) return;
     this.#speakWordBaseRange = range;
     const matchText = rangeTextExcludingInert(range);
-    this.#speakWordOffsets = computeWordOffsets(matchText, words);
+    this.#speakWordOffsets = computeWordOffsets(matchText, words, this.#speakPart?.wordsFrom);
     this.#speakWordRanges = [];
     if (words.length === 0) {
       // No word boundaries for this chunk: the sentence highlight was
@@ -1728,6 +1975,9 @@ export class TTSController extends EventTarget {
     }
     if (this.ttsEdgeClient.initialized) {
       await this.ttsEdgeClient.shutdown();
+    }
+    if (this.ttsCustomClient.initialized) {
+      await this.ttsCustomClient.shutdown();
     }
     if (this.ttsNativeClient?.initialized) {
       await this.ttsNativeClient.shutdown();

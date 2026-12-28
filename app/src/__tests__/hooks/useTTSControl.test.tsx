@@ -67,6 +67,15 @@ const mockBookData = {
   book: { primaryLanguage: 'en', title: 'T', author: 'A', coverImageUrl: '' },
 };
 
+// A session asks for the book's characters as they are now, not as they were
+// when it began.
+const expectRolesOf = (controller: { getRoles?: () => unknown }) => {
+  const ttsRoles = { enabled: true, characters: [] };
+  Object.assign(mockViewSettings, { ttsRoles });
+  expect(controller.getRoles?.()).toBe(ttsRoles);
+  Object.assign(mockViewSettings, { ttsRoles: undefined });
+};
+
 vi.mock('@/store/readerStore', () => {
   const store = {
     hoveredBookKey: null,
@@ -163,6 +172,7 @@ vi.mock('@/services/tts', () => ({
       seekToTime: vi.fn().mockResolvedValue(undefined),
       detachView: vi.fn(),
       setDocumentProvider: vi.fn(),
+      setCustomTTSServices: vi.fn(),
       anchorRangeInTtsDoc: vi.fn((range: Range) => range),
       attachView: vi.fn().mockResolvedValue(undefined),
       getSpeakingLang: vi.fn().mockReturnValue('en'),
@@ -307,6 +317,7 @@ describe('useTTSControl concurrent tts-speak events', () => {
 
       // The assertion that matters: exactly one controller was constructed.
       expect(ttsControllerInstances.length).toBe(1);
+      expectRolesOf(ttsControllerInstances[0] as { getRoles?: () => unknown });
 
       // Release any pending init() promises so the dispatch chain can unwind
       // cleanly (otherwise the act() would never settle).
@@ -845,6 +856,7 @@ describe('useTTSControl background session lifecycle', () => {
 
   it('claims the session at controller birth', async () => {
     await startSession();
+    expectRolesOf(ttsControllerInstances[0] as { getRoles?: () => unknown });
     expect(mockSessionManager.claim).toHaveBeenCalledWith(
       'book-1',
       ttsControllerInstances[0],
@@ -917,6 +929,7 @@ describe('useTTSControl background session lifecycle', () => {
       shutdown: vi.fn(),
       detachView: vi.fn(),
       setDocumentProvider: vi.fn(),
+      setCustomTTSServices: vi.fn(),
       anchorRangeInTtsDoc: vi.fn((range: Range) => range),
       attachView: vi.fn().mockResolvedValue(undefined),
       getSpeakingLang: vi.fn().mockReturnValue('en'),
@@ -959,6 +972,7 @@ describe('useTTSControl background session lifecycle', () => {
       mockView,
       expect.objectContaining({ bookKey: 'book-1' }),
     );
+    expectRolesOf(liveController.attachView.mock.calls.at(-1)![1] as { getRoles?: () => unknown });
   });
 });
 

@@ -203,6 +203,33 @@ export const getPrimaryLanguage = (lang: string | string[] | undefined) => {
   return 'en';
 };
 
+/**
+ * True when the book has a language its file doesn't declare: one the reader
+ * entered in Book Details, or one from a catalog.
+ */
+export const isBookLanguageSet = (
+  book: Pick<Book, 'metadata'>,
+  fileLanguage: string | string[] | undefined,
+): boolean => {
+  const language = book.metadata?.language;
+  return (
+    isValidLang(Array.isArray(language) ? language[0] : language) &&
+    String(language) !== String(fileLanguage)
+  );
+};
+
+/** The languages a book declares, when it declares more than one. */
+export const getBookLanguages = (book?: Book | null): string[] => {
+  const languages = book?.metadata?.language;
+  if (!Array.isArray(languages)) return [];
+  const codes = [
+    ...new Set(
+      languages.filter(isValidLang).map((lang) => getBookLangCode(getPrimaryLanguage(lang))),
+    ),
+  ];
+  return codes.length > 1 ? codes : [];
+};
+
 // Immutably apply edited metadata to a book, returning a NEW book object.
 // Callers must not mutate the existing book in place: <BookCover> is memoized
 // and compares fields off the book, so an in-place mutation makes the memo's

@@ -108,6 +108,13 @@ export function sanitizeSettingsForBackup(
         return rest;
       });
     }
+    if (Array.isArray(clone.customTTSServices)) {
+      clone.customTTSServices = clone.customTTSServices.map((service) => {
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        const { apiKey: _apiKey, ...rest } = service;
+        return rest;
+      });
+    }
   }
   return clone;
 }
