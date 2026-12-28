@@ -1,8 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "MyReader",
+  "productName": "myreader1",
   "mainBinaryName": "myreader",
-  "identifier": "com.poxenstudio.myreader",
+  "identifier": "com.poxenstudio.myreader1",
   "version": "../package.json",
   "build": {
     "frontendDist": "../out",
